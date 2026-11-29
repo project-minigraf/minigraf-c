@@ -1881,7 +1881,7 @@ pub extern "C" fn minigraf_begin_write(
 /// `API-018` once the transaction is finished.
 ///
 /// A user function cannot call the transaction whose statement runs it:
-/// there `minigraf_tx_execute`, `minigraf_tx_commit` and
+/// there `minigraf_tx_execute`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit` and
 /// `minigraf_tx_rollback` fail with `INT-001` and change nothing, and
 /// `minigraf_tx_free` must not be called.
 #[unsafe(no_mangle)]
@@ -1964,6 +1964,224 @@ pub extern "C" fn minigraf_tx_last_error(tx: *mut MiniGrafTx) -> *const c_char {
 pub extern "C" fn minigraf_tx_free(tx: *mut MiniGrafTx) {
     if !tx.is_null() {
         unsafe { drop(Box::from_raw(tx)) };
+    }
+}
+
+// ─── Incoming references (minigraf#925) ───────────────────────────────────────
+
+/// The outcome of incoming-reference discovery. MINIGRAF_INCOMING_REFS_INVALID
+/// is returned for NULL.
+///
+/// cbindgen:rename-all=ScreamingSnakeCase
+/// cbindgen:prefix-with-name=false
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MiniGrafIncomingRefsKind {
+    MinigrafIncomingRefsInvalid = -1,
+    MinigrafIncomingRefsComplete = 0,
+    MinigrafIncomingRefsExhausted = 1,
+}
+
+/// The exhausted limit, MINIGRAF_INCOMING_REF_BUDGET_NONE for complete results,
+/// or MINIGRAF_INCOMING_REF_BUDGET_INVALID for NULL.
+///
+/// cbindgen:rename-all=ScreamingSnakeCase
+/// cbindgen:prefix-with-name=false
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MiniGrafIncomingRefBudget {
+    MinigrafIncomingRefBudgetInvalid = -1,
+    MinigrafIncomingRefBudgetNone = 0,
+    MinigrafIncomingRefBudgetLinks = 1,
+    MinigrafIncomingRefBudgetRecords = 2,
+}
+
+/// An owned incoming-reference result. Read it through its accessors and free
+/// it once with `minigraf_incoming_refs_free`. Its strings remain valid until
+/// then, even after commit, rollback, transaction free or database close.
+/// Never pass these strings to `minigraf_string_free`.
+pub struct MiniGrafIncomingRefs {
+    kind: MiniGrafIncomingRefsKind,
+    budget: MiniGrafIncomingRefBudget,
+    records_examined: usize,
+    links: Vec<(CString, CString)>,
+}
+
+impl MiniGrafIncomingRefs {
+    fn from_core(result: minigraf::IncomingRefs) -> Result<Self, String> {
+        match result {
+            minigraf::IncomingRefs::Complete {
+                links,
+                records_examined,
+            } => Ok(Self {
+                kind: MiniGrafIncomingRefsKind::MinigrafIncomingRefsComplete,
+                budget: MiniGrafIncomingRefBudget::MinigrafIncomingRefBudgetNone,
+                records_examined,
+                links: links
+                    .into_iter()
+                    .map(|link| {
+                        let source = CString::new(link.source.to_string()).map_err(|_| {
+                            "[INT-000] incoming-reference source contains NUL".to_string()
+                        })?;
+                        let attribute = CString::new(link.attribute).map_err(|_| {
+                            "[INT-000] incoming-reference attribute contains NUL".to_string()
+                        })?;
+                        Ok((source, attribute))
+                    })
+                    .collect::<Result<_, String>>()?,
+            }),
+            minigraf::IncomingRefs::Exhausted {
+                budget,
+                records_examined,
+            } => Ok(Self {
+                kind: MiniGrafIncomingRefsKind::MinigrafIncomingRefsExhausted,
+                budget: match budget {
+                    minigraf::IncomingRefBudget::Links => {
+                        MiniGrafIncomingRefBudget::MinigrafIncomingRefBudgetLinks
+                    }
+                    minigraf::IncomingRefBudget::Records => {
+                        MiniGrafIncomingRefBudget::MinigrafIncomingRefBudgetRecords
+                    }
+                    _ => return Err("[INT-000] unsupported incoming-reference budget".into()),
+                },
+                records_examined,
+                links: Vec::new(),
+            }),
+            _ => Err("[INT-000] unsupported incoming-reference outcome".into()),
+        }
+    }
+}
+
+fn incoming_limit(value: i64, what: &str) -> Result<usize, MinigrafError> {
+    usize::try_from(value).map_err(|_| {
+        MinigrafError::invalid_argument(format!("{what} must be in 0..=min(i64::MAX, usize::MAX)"))
+    })
+}
+
+/// Discover incoming scalar Ref values in the current write view. Keywords,
+/// Strings, set members and derived facts are excluded; valid time is ignored.
+/// Earlier statements are visible. This read stages nothing and takes no
+/// transaction number; exhaustion does not undo earlier staged writes.
+///
+/// Both budgets are required: 0 through min(INT64_MAX, SIZE_MAX), including
+/// 2^32-1 on 32-bit targets. Zero is a real cap; there is no unlimited sentinel.
+/// `max_links` bounds distinct (source, attribute) pairs; `max_records` bounds
+/// fact versions examined, including superseded versions and retractions.
+/// Require complete before deleting; retry or abandon on exhausted, which
+/// exposes no partial links. A complete result with zero links is success.
+///
+/// Returns an owned result, or NULL on failure with `minigraf_tx_last_error`.
+/// A later successful call clears the error. NULL `tx` returns NULL without
+/// setting an error. Reentry from a user function of this transaction fails
+/// with INT-001 before locking or validation; a finished transaction (including
+/// after database close) fails with API-018 before validation. NULL, invalid
+/// UTF-8 or non-UUID `target`, and negative or unrepresentable budgets fail
+/// with API-017. An attribute containing an interior NUL fails with INT-000
+/// ("[INT-000] incoming-reference attribute contains NUL"). Unknown future
+/// core outcomes/budgets and caught panics also fail with INT-000. Read and lock
+/// failures remain errors. Calls on the transaction serialize across threads.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_tx_incoming_refs(
+    tx: *mut MiniGrafTx,
+    target: *const c_char,
+    max_links: i64,
+    max_records: i64,
+) -> *mut MiniGrafIncomingRefs {
+    if tx.is_null() {
+        return std::ptr::null_mut();
+    }
+    let tx = unsafe { &*tx };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tx.with(|t| {
+            let target = parse_uuid(arg_str(target, "target")?, "incoming-reference target")?;
+            let limits = minigraf::IncomingRefLimits::new(
+                incoming_limit(max_links, "max_links")?,
+                incoming_limit(max_records, "max_records")?,
+            );
+            t.incoming_refs(target, limits)
+        })
+        .and_then(|r| tx.outcome(MiniGrafIncomingRefs::from_core(r)))
+        .map_or(std::ptr::null_mut(), |r| Box::into_raw(Box::new(r)))
+    }));
+    match result {
+        Ok(r) => r,
+        Err(_) => {
+            tx.last_error
+                .set("[INT-000] incoming-reference lookup panicked".into());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// The typed outcome, or MINIGRAF_INCOMING_REFS_INVALID for NULL.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_incoming_refs_kind(
+    result: *const MiniGrafIncomingRefs,
+) -> MiniGrafIncomingRefsKind {
+    unsafe { result.as_ref() }.map_or(MiniGrafIncomingRefsKind::MinigrafIncomingRefsInvalid, |r| {
+        r.kind
+    })
+}
+
+/// The exhausted budget; MINIGRAF_INCOMING_REF_BUDGET_NONE for complete, or
+/// MINIGRAF_INCOMING_REF_BUDGET_INVALID for NULL.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_incoming_refs_budget(
+    result: *const MiniGrafIncomingRefs,
+) -> MiniGrafIncomingRefBudget {
+    unsafe { result.as_ref() }.map_or(
+        MiniGrafIncomingRefBudget::MinigrafIncomingRefBudgetInvalid,
+        |r| r.budget,
+    )
+}
+
+/// Fact versions examined, never above max_records. Returns 0 for NULL.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_incoming_refs_records_examined(
+    result: *const MiniGrafIncomingRefs,
+) -> usize {
+    unsafe { result.as_ref() }.map_or(0, |r| r.records_examined)
+}
+
+/// Number of links. Returns 0 for exhausted, complete-empty or NULL; use the
+/// outcome accessor to distinguish these cases. Result order is unspecified.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_incoming_refs_link_count(result: *const MiniGrafIncomingRefs) -> usize {
+    unsafe { result.as_ref() }.map_or(0, |r| r.links.len())
+}
+
+/// Canonical lowercase source UUID at zero-based index, owned by the result.
+/// Returns NULL for NULL result, exhausted or out-of-range index. Do not free
+/// the string; it remains valid until `minigraf_incoming_refs_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_incoming_refs_source(
+    result: *const MiniGrafIncomingRefs,
+    index: usize,
+) -> *const c_char {
+    unsafe { result.as_ref() }
+        .and_then(|r| r.links.get(index))
+        .map_or(std::ptr::null(), |link| link.0.as_ptr())
+}
+
+/// Attribute at zero-based index, owned by the result. Returns NULL for NULL
+/// result, exhausted or out-of-range index. Do not free the string; it remains
+/// valid until `minigraf_incoming_refs_free`. Interior NUL is rejected by lookup.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_incoming_refs_attribute(
+    result: *const MiniGrafIncomingRefs,
+    index: usize,
+) -> *const c_char {
+    unsafe { result.as_ref() }
+        .and_then(|r| r.links.get(index))
+        .map_or(std::ptr::null(), |link| link.1.as_ptr())
+}
+
+/// Free the result and every string it owns. NULL is a no-op. No transaction
+/// handle is needed. Do not use the result or its strings after this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_incoming_refs_free(result: *mut MiniGrafIncomingRefs) {
+    if !result.is_null() {
+        unsafe { drop(Box::from_raw(result)) };
     }
 }
 
@@ -3829,6 +4047,14 @@ mod tests {
         minigraf_string_free(executed);
         refused &= minigraf_tx_commit(tx) == -1 && tx_code(tx) == "INT-001";
         refused &= minigraf_tx_rollback(tx) == -1 && tx_code(tx) == "INT-001";
+        for (target, links, records) in [(INCOMING_TARGET, 2, 100), ("invalid", -1, -1)] {
+            let r = incoming(tx, target, links, records);
+            refused &= r.is_null() && tx_code(tx) == "INT-001";
+            minigraf_incoming_refs_free(r);
+        }
+        let r = minigraf_tx_incoming_refs(tx, std::ptr::null(), -1, -1);
+        refused &= r.is_null() && tx_code(tx) == "INT-001";
+        minigraf_incoming_refs_free(r);
         c_int::from(refused)
     }
 
@@ -3916,6 +4142,373 @@ mod tests {
         ))
         .expect("the rule is still registered");
         assert_eq!(names_of(&r), ["Alice", "Bob"]);
+        minigraf_close(db);
+    }
+    const INCOMING_TARGET: &str = "82958a33-8334-5ef8-ae38-de39ce3fab69";
+    const INCOMING_SOURCE: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+    fn incoming_setup(tx: *mut MiniGrafTx) {
+        tx_exec(
+            tx,
+            &format!(
+                r#"(transact [[#uuid "{INCOMING_SOURCE}" :edge #uuid "{INCOMING_TARGET}"]
+                         [#uuid "{INCOMING_SOURCE}" :other #uuid "{INCOMING_TARGET}"]
+                         [:alias :edge :target] [:text :edge "{INCOMING_TARGET}"]
+                         [:set :edge #{{#uuid "{INCOMING_TARGET}"}}]])"#
+            ),
+        )
+        .expect("stage references");
+    }
+
+    fn incoming(
+        tx: *mut MiniGrafTx,
+        target: &str,
+        links: i64,
+        records: i64,
+    ) -> *mut MiniGrafIncomingRefs {
+        minigraf_tx_incoming_refs(tx, c(target).as_ptr(), links, records)
+    }
+
+    fn incoming_pairs(
+        r: *const MiniGrafIncomingRefs,
+    ) -> std::collections::BTreeSet<(String, String)> {
+        assert!(!r.is_null(), "lookup succeeded");
+        assert_eq!(
+            minigraf_incoming_refs_kind(r),
+            MiniGrafIncomingRefsKind::MinigrafIncomingRefsComplete
+        );
+        assert_eq!(
+            minigraf_incoming_refs_budget(r),
+            MiniGrafIncomingRefBudget::MinigrafIncomingRefBudgetNone
+        );
+        (0..minigraf_incoming_refs_link_count(r))
+            .map(|i| {
+                (
+                    text(minigraf_incoming_refs_source(r, i)),
+                    text(minigraf_incoming_refs_attribute(r, i)),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_incoming(tx: *mut MiniGrafTx) {
+        let limit = i64::try_from(usize::MAX).unwrap_or(i64::MAX);
+        let r = incoming(tx, &INCOMING_TARGET.to_uppercase(), limit, limit);
+        assert_eq!(
+            incoming_pairs(r),
+            std::collections::BTreeSet::from([
+                (INCOMING_SOURCE.into(), ":edge".into()),
+                (INCOMING_SOURCE.into(), ":other".into())
+            ])
+        );
+        assert!(minigraf_incoming_refs_records_examined(r) >= 2);
+        assert!(minigraf_incoming_refs_source(r, 2).is_null());
+        assert!(minigraf_incoming_refs_attribute(r, usize::MAX).is_null());
+        minigraf_incoming_refs_free(r);
+    }
+
+    #[test]
+    fn incoming_refs_typed_outcomes_and_retry() {
+        let db = minigraf_open_in_memory();
+        let tx = begin(db, None);
+        let empty = incoming(tx, INCOMING_TARGET, 0, 0);
+        assert!(incoming_pairs(empty).is_empty());
+        assert_eq!(minigraf_incoming_refs_records_examined(empty), 0);
+        assert!(minigraf_incoming_refs_source(empty, 0).is_null());
+        minigraf_incoming_refs_free(empty);
+        incoming_setup(tx);
+        assert_incoming(tx);
+        for (links, records, budget, examined) in [
+            (
+                1,
+                100,
+                MiniGrafIncomingRefBudget::MinigrafIncomingRefBudgetLinks,
+                2,
+            ),
+            (
+                2,
+                1,
+                MiniGrafIncomingRefBudget::MinigrafIncomingRefBudgetRecords,
+                1,
+            ),
+            (
+                0,
+                0,
+                MiniGrafIncomingRefBudget::MinigrafIncomingRefBudgetRecords,
+                0,
+            ),
+        ] {
+            let r = incoming(tx, INCOMING_TARGET, links, records);
+            assert!(!r.is_null());
+            assert_eq!(
+                minigraf_incoming_refs_kind(r),
+                MiniGrafIncomingRefsKind::MinigrafIncomingRefsExhausted
+            );
+            assert_eq!(minigraf_incoming_refs_budget(r), budget);
+            assert_eq!(minigraf_incoming_refs_records_examined(r), examined);
+            assert_eq!(minigraf_incoming_refs_link_count(r), 0);
+            assert!(minigraf_incoming_refs_source(r, 0).is_null());
+            assert!(minigraf_incoming_refs_attribute(r, 0).is_null());
+            minigraf_incoming_refs_free(r);
+        }
+        // Exact cap, and exhaustion did not discard the staged writes.
+        let kept = incoming(tx, INCOMING_TARGET, 2, 100);
+        assert_eq!(incoming_pairs(kept).len(), 2);
+        assert_eq!(minigraf_tx_rollback(tx), 0);
+        minigraf_tx_free(tx);
+        assert_eq!(
+            incoming_pairs(kept).len(),
+            2,
+            "result survives rollback and free"
+        );
+        minigraf_close(db);
+        assert_eq!(
+            incoming_pairs(kept).len(),
+            2,
+            "result survives database close"
+        );
+        minigraf_incoming_refs_free(kept);
+    }
+
+    #[test]
+    fn incoming_refs_commit_reopen_and_rollback() {
+        let (file, path) = tmp("incoming");
+        let db = minigraf_open(path.as_ptr());
+        let tx = begin(db, None);
+        incoming_setup(tx);
+        let kept = incoming(tx, INCOMING_TARGET, 2, 100);
+        assert_eq!(minigraf_tx_commit(tx), 0);
+        assert!(incoming(tx, "invalid", -1, -1).is_null());
+        assert_eq!(tx_code(tx), "API-018");
+        minigraf_tx_free(tx);
+        assert_eq!(
+            incoming_pairs(kept).len(),
+            2,
+            "result survives commit and free"
+        );
+        minigraf_incoming_refs_free(kept);
+        assert_eq!(minigraf_checkpoint(db), 0);
+        minigraf_close(db);
+        let db = minigraf_open(path.as_ptr());
+        let tx = begin(db, None);
+        assert_incoming(tx);
+        tx_exec(
+            tx,
+            &format!(r#"(retract [[#uuid "{INCOMING_SOURCE}" :edge #uuid "{INCOMING_TARGET}"]])"#),
+        )
+        .expect("retract");
+        let r = incoming(tx, INCOMING_TARGET, 2, 100);
+        assert_eq!(
+            incoming_pairs(r),
+            std::collections::BTreeSet::from([(INCOMING_SOURCE.into(), ":other".into())])
+        );
+        minigraf_incoming_refs_free(r);
+        assert_eq!(minigraf_tx_rollback(tx), 0);
+        assert!(incoming(tx, "invalid", -1, -1).is_null());
+        assert_eq!(tx_code(tx), "API-018");
+        minigraf_tx_free(tx);
+        let tx = begin(db, None);
+        assert_incoming(tx);
+        minigraf_tx_free(tx);
+        let mut count = 0;
+        assert_eq!(minigraf_current_tx_count(db, &mut count), 0);
+        assert_eq!(count, 1, "lookups and rollback take no transaction number");
+        minigraf_close(db);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn incoming_refs_invalid_arguments_and_null_accessors() {
+        let db = minigraf_open_in_memory();
+        let tx = begin(db, None);
+        let invalid_utf8 = [0xff_u8, 0];
+        for (target, links, records) in [
+            (c("invalid"), 1, 1),
+            (c(INCOMING_TARGET), -1, 1),
+            (c(INCOMING_TARGET), 1, -1),
+            (c(INCOMING_TARGET), i64::MIN, i64::MIN),
+        ] {
+            assert!(minigraf_tx_incoming_refs(tx, target.as_ptr(), links, records).is_null());
+            assert_eq!(tx_code(tx), "API-017");
+        }
+        for target in [std::ptr::null(), invalid_utf8.as_ptr().cast()] {
+            assert!(minigraf_tx_incoming_refs(tx, target, 1, 1).is_null());
+            assert_eq!(tx_code(tx), "API-017");
+        }
+        #[cfg(target_pointer_width = "32")]
+        for (links, records) in [(1_i64 << 32, 1), (1, 1_i64 << 32)] {
+            assert!(incoming(tx, INCOMING_TARGET, links, records).is_null());
+            assert_eq!(tx_code(tx), "API-017");
+        }
+        let r = incoming(tx, INCOMING_TARGET, 0, 0);
+        assert!(incoming_pairs(r).is_empty());
+        assert!(minigraf_tx_last_error(tx).is_null(), "success clears error");
+        minigraf_incoming_refs_free(r);
+        incoming_setup(tx);
+        assert_incoming(tx);
+        minigraf_close(db);
+        let invalid = c("invalid");
+        for target in [
+            std::ptr::null(),
+            invalid_utf8.as_ptr().cast(),
+            invalid.as_ptr(),
+        ] {
+            // The finished check must not even read target.
+            assert!(minigraf_tx_incoming_refs(tx, target, -1, -1).is_null());
+            assert_eq!(tx_code(tx), "API-018");
+        }
+        minigraf_tx_free(tx);
+        assert!(
+            minigraf_tx_incoming_refs(std::ptr::null_mut(), std::ptr::null(), -1, -1).is_null()
+        );
+        let null = std::ptr::null();
+        assert_eq!(
+            minigraf_incoming_refs_kind(null),
+            MiniGrafIncomingRefsKind::MinigrafIncomingRefsInvalid
+        );
+        assert_eq!(
+            minigraf_incoming_refs_budget(null),
+            MiniGrafIncomingRefBudget::MinigrafIncomingRefBudgetInvalid
+        );
+        assert_eq!(minigraf_incoming_refs_records_examined(null), 0);
+        assert_eq!(minigraf_incoming_refs_link_count(null), 0);
+        assert!(minigraf_incoming_refs_source(null, 0).is_null());
+        assert!(minigraf_incoming_refs_attribute(null, 0).is_null());
+        minigraf_incoming_refs_free(std::ptr::null_mut());
+    }
+
+    #[test]
+    fn incoming_refs_serializes_across_threads() {
+        let db = minigraf_open_in_memory();
+        let tx = begin(db, None);
+        incoming_setup(tx);
+        let tx = Ptr(tx);
+        let (started, recv_started) = std::sync::mpsc::channel();
+        let (done, recv_done) = std::sync::mpsc::channel();
+        let guard = unsafe { &*tx.get() }.slot.lock().expect("lock");
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            assert_incoming(tx.get());
+            done.send(()).unwrap();
+        });
+        recv_started.recv_timeout(STUCK).expect("worker started");
+        assert!(
+            recv_done.recv_timeout(WAITS).is_err(),
+            "lookup waits for the transaction lock"
+        );
+        drop(guard);
+        recv_done
+            .recv_timeout(STUCK)
+            .expect("lookup finishes after lock release");
+        worker.join().expect("lookup on another thread");
+        minigraf_tx_free(tx.get());
+        let tx = begin(db, None);
+        let r = incoming(tx, INCOMING_TARGET, 0, 0);
+        assert!(incoming_pairs(r).is_empty(), "free discarded staged links");
+        minigraf_incoming_refs_free(r);
+        minigraf_tx_free(tx);
+        minigraf_close(db);
+    }
+
+    #[test]
+    fn incoming_refs_reports_interior_nul_attribute_as_internal_error() {
+        let result = MiniGrafIncomingRefs::from_core(minigraf::IncomingRefs::Complete {
+            links: vec![minigraf::IncomingRef::new(
+                minigraf::EntityId::parse_str(INCOMING_SOURCE).unwrap(),
+                ":bad\0attribute".into(),
+            )],
+            records_examined: 1,
+        });
+        let Err(error) = result else {
+            panic!("interior NUL must not truncate")
+        };
+        assert_eq!(error, "[INT-000] incoming-reference attribute contains NUL");
+    }
+
+    #[test]
+    fn incoming_refs_reports_stored_nul_attribute_as_internal_error() {
+        let (file, path) = tmp("incoming_nul");
+        let mut error_out = std::ptr::null_mut();
+        let writer = minigraf_log_writer_create(path.as_ptr(), std::ptr::null(), &mut error_out);
+        assert!(!writer.is_null() && error_out.is_null());
+        let record = c(&serde_json::json!({
+            "entity": INCOMING_SOURCE, "attribute": ":bad\0attribute",
+            "value": {"type": "ref", "value": INCOMING_TARGET},
+            "tx_count": 1, "tx_id": 1, "valid_from": 0, "valid_to": i64::MAX,
+            "asserted": true,
+        })
+        .to_string());
+        assert_eq!(minigraf_log_writer_append(writer, record.as_ptr()), 0);
+        assert_eq!(minigraf_log_writer_finish(writer), 0);
+        minigraf_log_writer_free(writer);
+        let db = minigraf_open(path.as_ptr());
+        let tx = begin(db, None);
+        assert!(incoming(tx, INCOMING_TARGET, 1, 100).is_null());
+        assert_eq!(
+            text(minigraf_tx_last_error(tx)),
+            "[INT-000] incoming-reference attribute contains NUL"
+        );
+        let empty = incoming(tx, "00000000-0000-0000-0000-000000000000", 0, 0);
+        assert!(incoming_pairs(empty).is_empty());
+        assert!(minigraf_tx_last_error(tx).is_null());
+        minigraf_incoming_refs_free(empty);
+        minigraf_tx_free(tx);
+        minigraf_close(db);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+    #[test]
+    fn incoming_refs_leave_wal_and_fact_log_unchanged() {
+        let (file, path) = tmp("incoming_read_only");
+        let db = minigraf_open(path.as_ptr());
+        let tx = begin(db, None);
+        incoming_setup(tx);
+        assert_eq!(minigraf_tx_commit(tx), 0);
+        minigraf_tx_free(tx);
+        let facts = read_log(db);
+        let wal_path = file.with_extension("graph.wal");
+        let wal = std::fs::read(&wal_path).expect("WAL before lookups");
+        let tx = begin(db, None);
+        assert_incoming(tx);
+        let exhausted = incoming(tx, INCOMING_TARGET, 0, 0);
+        assert_eq!(
+            minigraf_incoming_refs_kind(exhausted),
+            MiniGrafIncomingRefsKind::MinigrafIncomingRefsExhausted
+        );
+        minigraf_incoming_refs_free(exhausted);
+        assert!(incoming(tx, "invalid", -1, -1).is_null());
+        assert_eq!(tx_code(tx), "API-017");
+        assert_eq!(std::fs::read(&wal_path).expect("WAL after lookups"), wal);
+        assert_eq!(
+            minigraf_tx_commit(tx),
+            0,
+            "read-only transaction can commit"
+        );
+        minigraf_tx_free(tx);
+        assert_eq!(read_log(db), facts, "lookup staged no facts");
+        let mut count = 0;
+        assert_eq!(minigraf_current_tx_count(db, &mut count), 0);
+        assert_eq!(count, 1, "read-only commit takes no transaction number");
+        minigraf_close(db);
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    #[test]
+    fn incoming_refs_lock_failure_is_not_a_result() {
+        let db = minigraf_open_in_memory();
+        let tx = Ptr(begin(db, None));
+        let failed = std::thread::spawn(move || {
+            let _guard = unsafe { &*tx.get() }.slot.lock().expect("lock");
+            panic!("poison the transaction lock");
+        })
+        .join();
+        assert!(failed.is_err());
+        let result = incoming(tx.get(), INCOMING_TARGET, 0, 0);
+        assert!(
+            result.is_null(),
+            "a lock error must not look complete-empty"
+        );
+        assert!(text(minigraf_tx_last_error(tx.get())).contains("lock poisoned"));
+        minigraf_tx_free(tx.get());
         minigraf_close(db);
     }
 }
