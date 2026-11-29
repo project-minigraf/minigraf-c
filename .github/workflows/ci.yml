@@ -36,6 +36,7 @@ jobs:
   # runs it, so the header and the C calling convention are tested, not only Rust.
   c-smoke:
     name: C smoke test (ubuntu-latest)
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,12 +44,13 @@ jobs:
           ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release
-      - name: Compile and run tests/c/etl_smoke.c
+      - name: Compile and run ETL and incoming-reference C checks with AddressSanitizer
         run: |
-          gcc -std=c99 -Wall -Wextra -Werror -Iinclude tests/c/etl_smoke.c \
+          gcc -std=c99 -Wall -Wextra -Werror -g -fsanitize=address -fno-omit-frame-pointer \
+            -Iinclude tests/c/etl_smoke.c \
             target/release/libminigraf.a -lpthread -ldl -lm -o etl_smoke
           dir=$(mktemp -d)
-          ./etl_smoke "$dir"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 timeout 30 ./etl_smoke "$dir"
 
   check-header-drift:
     name: Verify minigraf.h is up to date

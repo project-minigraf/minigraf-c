@@ -2,6 +2,7 @@
  * across a reopen, and the error path for invalid Datalog.
  * Usage: contract <empty directory for the database file> */
 #include "minigraf.h"
+#include "incoming_refs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,6 +220,8 @@ int main(int argc, char **argv) {
     tdb = minigraf_open(tpath);
     check(tdb != NULL && query_has(tdb, "Bob"), "the commit survives reopen");
     minigraf_close(tdb);
+
+    failures += incoming_refs_test(argv[1]);
 
     if (failures) fprintf(stderr, "%d check(s) failed\n", failures);
     return failures ? 1 : 0;

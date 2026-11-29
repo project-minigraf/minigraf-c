@@ -9,11 +9,36 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+// The outcome of incoming-reference discovery. MINIGRAF_INCOMING_REFS_INVALID
+// is returned for NULL.
+//
+typedef enum MiniGrafIncomingRefsKind {
+  MINIGRAF_INCOMING_REFS_INVALID = -1,
+  MINIGRAF_INCOMING_REFS_COMPLETE = 0,
+  MINIGRAF_INCOMING_REFS_EXHAUSTED = 1,
+} MiniGrafIncomingRefsKind;
+
+// The exhausted limit, MINIGRAF_INCOMING_REF_BUDGET_NONE for complete results,
+// or MINIGRAF_INCOMING_REF_BUDGET_INVALID for NULL.
+//
+typedef enum MiniGrafIncomingRefBudget {
+  MINIGRAF_INCOMING_REF_BUDGET_INVALID = -1,
+  MINIGRAF_INCOMING_REF_BUDGET_NONE = 0,
+  MINIGRAF_INCOMING_REF_BUDGET_LINKS = 1,
+  MINIGRAF_INCOMING_REF_BUDGET_RECORDS = 2,
+} MiniGrafIncomingRefBudget;
+
 typedef struct MiniGrafCursor MiniGrafCursor;
 
 typedef struct MiniGrafDb MiniGrafDb;
 
 typedef struct MiniGrafFactLog MiniGrafFactLog;
+
+// An owned incoming-reference result. Read it through its accessors and free
+// it once with `minigraf_incoming_refs_free`. Its strings remain valid until
+// then, even after commit, rollback, transaction free or database close.
+// Never pass these strings to `minigraf_string_free`.
+typedef struct MiniGrafIncomingRefs MiniGrafIncomingRefs;
 
 typedef struct MiniGrafLogWriter MiniGrafLogWriter;
 
@@ -313,7 +338,7 @@ struct MiniGrafTx *minigraf_begin_write(struct MiniGrafDb *handle, const char *o
 // `API-018` once the transaction is finished.
 //
 // A user function cannot call the transaction whose statement runs it:
-// there `minigraf_tx_execute`, `minigraf_tx_commit` and
+// there `minigraf_tx_execute`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit` and
 // `minigraf_tx_rollback` fail with `INT-001` and change nothing, and
 // `minigraf_tx_free` must not be called.
 char *minigraf_tx_execute(struct MiniGrafTx *tx, const char *datalog);
@@ -336,6 +361,62 @@ const char *minigraf_tx_last_error(struct MiniGrafTx *tx);
 // `minigraf_close` of its database, which rolls back an open transaction.
 // NULL is a no-op.
 void minigraf_tx_free(struct MiniGrafTx *tx);
+
+// Discover incoming scalar Ref values in the current write view. Keywords,
+// Strings, set members and derived facts are excluded; valid time is ignored.
+// Earlier statements are visible. This read stages nothing and takes no
+// transaction number; exhaustion does not undo earlier staged writes.
+//
+// Both budgets are required: 0 through min(INT64_MAX, SIZE_MAX), including
+// 2^32-1 on 32-bit targets. Zero is a real cap; there is no unlimited sentinel.
+// `max_links` bounds distinct (source, attribute) pairs; `max_records` bounds
+// fact versions examined, including superseded versions and retractions.
+// Require complete before deleting; retry or abandon on exhausted, which
+// exposes no partial links. A complete result with zero links is success.
+//
+// Returns an owned result, or NULL on failure with `minigraf_tx_last_error`.
+// A later successful call clears the error. NULL `tx` returns NULL without
+// setting an error. Reentry from a user function of this transaction fails
+// with INT-001 before locking or validation; a finished transaction (including
+// after database close) fails with API-018 before validation. NULL, invalid
+// UTF-8 or non-UUID `target`, and negative or unrepresentable budgets fail
+// with API-017. An attribute containing an interior NUL fails with INT-000
+// ("[INT-000] incoming-reference attribute contains NUL"). Unknown future
+// core outcomes/budgets and caught panics also fail with INT-000. Read and lock
+// failures remain errors. Calls on the transaction serialize across threads.
+struct MiniGrafIncomingRefs *minigraf_tx_incoming_refs(struct MiniGrafTx *tx,
+                                                       const char *target,
+                                                       int64_t max_links,
+                                                       int64_t max_records);
+
+// The typed outcome, or MINIGRAF_INCOMING_REFS_INVALID for NULL.
+enum MiniGrafIncomingRefsKind minigraf_incoming_refs_kind(const struct MiniGrafIncomingRefs *result);
+
+// The exhausted budget; MINIGRAF_INCOMING_REF_BUDGET_NONE for complete, or
+// MINIGRAF_INCOMING_REF_BUDGET_INVALID for NULL.
+enum MiniGrafIncomingRefBudget minigraf_incoming_refs_budget(const struct MiniGrafIncomingRefs *result);
+
+// Fact versions examined, never above max_records. Returns 0 for NULL.
+size_t minigraf_incoming_refs_records_examined(const struct MiniGrafIncomingRefs *result);
+
+// Number of links. Returns 0 for exhausted, complete-empty or NULL; use the
+// outcome accessor to distinguish these cases. Result order is unspecified.
+size_t minigraf_incoming_refs_link_count(const struct MiniGrafIncomingRefs *result);
+
+// Canonical lowercase source UUID at zero-based index, owned by the result.
+// Returns NULL for NULL result, exhausted or out-of-range index. Do not free
+// the string; it remains valid until `minigraf_incoming_refs_free`.
+const char *minigraf_incoming_refs_source(const struct MiniGrafIncomingRefs *result, size_t index);
+
+// Attribute at zero-based index, owned by the result. Returns NULL for NULL
+// result, exhausted or out-of-range index. Do not free the string; it remains
+// valid until `minigraf_incoming_refs_free`. Interior NUL is rejected by lookup.
+const char *minigraf_incoming_refs_attribute(const struct MiniGrafIncomingRefs *result,
+                                             size_t index);
+
+// Free the result and every string it owns. NULL is a no-op. No transaction
+// handle is needed. Do not use the result or its strings after this call.
+void minigraf_incoming_refs_free(struct MiniGrafIncomingRefs *result);
 
 // Return the last error message. Valid until the next call on the same handle.
 // Returns NULL if no error has occurred.

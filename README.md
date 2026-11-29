@@ -53,6 +53,9 @@ Compile, from the unpacked archive:
   still be freed.
 - Strings returned by the `*_last_error` functions belong to the object and are valid
   until its next call. Every error message starts with its code, such as `[API-015]`.
+- Incoming-reference results own their strings until `minigraf_incoming_refs_free`;
+  never pass these strings to `minigraf_string_free`. Their lifetime is independent
+  of the transaction and database.
 - Passing `NULL` to any function is safe (no-op or returns NULL/error).
 
 ## API
@@ -237,8 +240,7 @@ char *r = minigraf_execute(db,
 
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824). First in the release built on core v3.0.0 (core commit
-`32d71ce0`).
+back (minigraf#824, v3.0.0). This binding currently pins core commit `353bd58b`.
 
 ```c
 MiniGrafTx *tx = minigraf_begin_write(db, "{\"chunk_facts\": 10000}");
@@ -262,7 +264,8 @@ minigraf_tx_free(tx); /* rolls back if it is still open */
   transaction open. There are no cursors or prepared queries inside a transaction.
 - `minigraf_tx_commit(tx)` (0 or -1) applies everything as one transaction; a commit
   that fails rolls back. `minigraf_tx_rollback(tx)` discards it. Either way it is
-  finished: `minigraf_tx_execute` and `minigraf_tx_commit` then fail with API-018, and
+  finished: `minigraf_tx_execute`, `minigraf_tx_incoming_refs` and `minigraf_tx_commit`
+  then fail with API-018, and
   `minigraf_tx_rollback` does nothing and returns 0.
 - `minigraf_tx_free(tx)` rolls back an open transaction and frees it; NULL is a no-op.
   Commit is always explicit.
@@ -271,11 +274,85 @@ minigraf_tx_free(tx); /* rolls back if it is still open */
 - A transaction handle may be used from several threads; each call runs whole.
 - An open transaction holds the database's write lock until it finishes, so end every
   transaction explicitly or through `minigraf_tx_free`. On the thread that began it, database
-  calls (`minigraf_execute`, `minigraf_query`, `minigraf_prepare`, `minigraf_fact_log`, `minigraf_checkpoint`, another `minigraf_begin_write`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`minigraf_tx_execute`, `minigraf_tx_commit`, `minigraf_tx_rollback`) gets INT-001 too. On
+  calls (`minigraf_execute`, `minigraf_query`, `minigraf_prepare`, `minigraf_fact_log`, `minigraf_checkpoint`, another `minigraf_begin_write`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`minigraf_tx_execute`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit`, `minigraf_tx_rollback`) gets INT-001 too. On
   other threads, writes and begins wait until it ends; queries read the committed
   state. Use a transaction on the thread that began it: a thread that uses one it did
   not begin and then writes through the database waits on that transaction.
 - Rules registered inside a transaction stay registered after a rollback.
+
+### Incoming references
+
+```c
+MiniGrafIncomingRefs *minigraf_tx_incoming_refs(
+    MiniGrafTx *tx, const char *target, int64_t max_links, int64_t max_records);
+```
+
+This typed lookup (core `353bd58b`, minigraf#925) sees the transaction's current
+write view, including earlier staged assertions and retractions. It counts only
+stored scalar Ref values: Keywords (even with the same spelling), UUID-looking
+Strings, refs inside Sets and derived facts are excluded. Valid time is ignored,
+including future and expired assertions. Source UUIDs are canonical lowercase;
+link order is unspecified.
+
+Both budgets are required and accept **0 through min(INT64_MAX, SIZE_MAX)**:
+2^63-1 on 64-bit targets, **2^32-1 on 32-bit targets**. Zero is a real limit;
+there is no unlimited sentinel. The largest accepted value does not reserve
+memory proportional to the budget. `max_links` caps distinct `(source, attribute)`
+pairs. `max_records` caps fact versions examined across storage layers, including
+superseded versions, retractions and lookahead. The records count never exceeds
+that cap. An unknown target completes empty even with `(0, 0)`; a target with
+only dead history may exhaust the records budget at zero.
+
+Run discovery before staging deletes. **Require complete before deleting; retry
+or abandon on exhausted.** Exhaustion exposes no partial links and **does not undo
+earlier staged writes**. Complete, exhausted and invalid-argument calls leave the
+transaction usable. Lookup stages nothing, allocates no transaction number and
+writes no WAL entry.
+
+```c
+MiniGrafTx *tx = minigraf_begin_write(db, NULL);
+if (!tx) { fprintf(stderr, "%s\n", minigraf_last_error(db)); return 1; }
+MiniGrafIncomingRefs *refs = minigraf_tx_incoming_refs(
+    tx, "82958a33-8334-5ef8-ae38-de39ce3fab69", 1000, 10000);
+if (!refs) {
+    fprintf(stderr, "%s\n", minigraf_tx_last_error(tx));
+} else if (minigraf_incoming_refs_kind(refs) == MINIGRAF_INCOMING_REFS_COMPLETE) {
+    /* Only this branch has a complete list, including a successful empty list. */
+    for (size_t i = 0; i < minigraf_incoming_refs_link_count(refs); i++) {
+        printf("%s %s\n", minigraf_incoming_refs_source(refs, i),
+               minigraf_incoming_refs_attribute(refs, i));
+    }
+    /* Any deletion would be staged here, after complete discovery. */
+} else if (minigraf_incoming_refs_kind(refs) == MINIGRAF_INCOMING_REFS_EXHAUSTED) {
+    printf("Exhausted %s after %zu records; retry or abandon\n",
+           minigraf_incoming_refs_budget(refs) == MINIGRAF_INCOMING_REF_BUDGET_LINKS
+               ? "links" : "records",
+           minigraf_incoming_refs_records_examined(refs));
+}
+minigraf_tx_free(tx); /* this read-only example rolls back */
+minigraf_incoming_refs_free(refs); /* also safe after commit, rollback or close */
+```
+
+The result owns its NUL-terminated source and attribute strings until one call to
+`minigraf_incoming_refs_free`; never free them with `minigraf_string_free`. The
+result remains readable after the transaction is committed, rolled back or freed,
+or the database is closed. Freeing NULL does nothing. Accessors take a const
+result pointer; NULL returns `MINIGRAF_INCOMING_REFS_INVALID` /
+`MINIGRAF_INCOMING_REF_BUDGET_INVALID`, zero counts and NULL strings. Complete
+results have `MINIGRAF_INCOMING_REF_BUDGET_NONE`.
+Exhausted results have zero links and NULL strings. An out-of-range index returns
+NULL. A complete result with zero links is success, distinct from a NULL result.
+
+Failures return NULL and set `minigraf_tx_last_error(tx)`; a later successful call
+clears it. A NULL transaction returns NULL without storing an error. Precedence:
+reentry from a user function of this transaction is `INT-001` before locking or
+validation, then a finished transaction (also after `minigraf_close`) is `API-018`,
+then invalid arguments are `API-017`. Invalid arguments include NULL, invalid
+UTF-8 or non-UUID targets, negative or unrepresentable budgets. An attribute with
+an interior NUL gives `[INT-000] incoming-reference attribute contains NUL`, never
+a truncated string. Unknown future core outcomes/budgets and caught panics give
+`INT-000`; storage and lock failures stay errors. Calls on the same transaction
+serialize across threads.
 
 ## Building from source
 

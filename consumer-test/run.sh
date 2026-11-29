@@ -70,7 +70,7 @@ for f in include/minigraf.h LICENSE-MIT LICENSE-APACHE; do
 done
 
 cd "$WORK/pkg"
-cp "$HERE/quickstart.c" "$HERE/contract.c" .
+cp "$HERE/quickstart.c" "$HERE/contract.c" "$HERE/incoming_refs.h" .
 if [ "$PLATFORM" = windows-x86_64 ]; then
   [ -f minigraf.dll.lib ] || { echo "::error::archive has no minigraf.dll.lib import library"; exit 1; }
   # Dash options, not slash: Git Bash would rewrite /I... as a path.

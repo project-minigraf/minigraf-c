@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "minigraf.h"
+#include "../../consumer-test/incoming_refs.h"
 
 static int failures = 0;
 #define CHECK(cond, what) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); failures++; } } while (0)
@@ -103,6 +104,8 @@ int main(int argc, char **argv) {
     CHECK(reopened != NULL, "reopen after close with a prepared query alive");
     minigraf_close(reopened);
     minigraf_prepared_free(pq);
+
+    failures += incoming_refs_test(argv[1]);
 
     if (failures > 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
