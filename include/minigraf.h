@@ -79,7 +79,15 @@ struct MiniGrafDb *minigraf_open(const char *path);
 // Open an in-memory Minigraf database. Returns NULL on error.
 struct MiniGrafDb *minigraf_open_in_memory(void);
 
-// Close a database and free all associated memory.
+// Close and free the database, rolling back open transactions and releasing
+// its prepared queries, cursors (including prepared-query cursors) and fact
+// logs. Their handles must still be freed with their respective free functions.
+// Released cursors and logs return NULL without error from next_batch;
+// prepared queries and finished transactions report API-018.
+//
+// From a user function in a running statement of this database's transaction,
+// close does nothing and sets INT-001 (call `minigraf_last_error`). The database
+// remains open and must be closed later. NULL is a no-op.
 void minigraf_close(struct MiniGrafDb *handle);
 
 // Execute a Datalog string. Returns a JSON string on success (caller must free
@@ -122,7 +130,7 @@ int minigraf_current_tx_count(struct MiniGrafDb *handle, uint64_t *out);
 
 // Open a cursor over a `(query ...)`; its answer is fixed when it opens.
 // Returns NULL on error (call `minigraf_last_error` on `handle`). Free the
-// cursor with `minigraf_cursor_free`.
+// cursor with `minigraf_cursor_free`, also after `minigraf_close`.
 struct MiniGrafCursor *minigraf_query(struct MiniGrafDb *handle, const char *datalog);
 
 // The `:find` variables as a JSON array of strings. Free with
@@ -131,15 +139,16 @@ char *minigraf_cursor_vars(struct MiniGrafCursor *cursor);
 
 // The next batch of at most `max_rows` rows (0 counts as 1) as a JSON array of
 // rows, encoded like `minigraf_execute`'s `results`; free it with
-// `minigraf_string_free`. Returns NULL at the end, or on error, when
-// `minigraf_cursor_last_error` is not NULL.
+// `minigraf_string_free`. Returns NULL without error at the end or after
+// `minigraf_close` of its database. On error, returns NULL with
+// `minigraf_cursor_last_error` not NULL.
 char *minigraf_cursor_next_batch(struct MiniGrafCursor *cursor, size_t max_rows);
 
 // The error of the last `minigraf_cursor_next_batch`, or NULL if it had none.
 // Valid until the next call on the cursor.
 const char *minigraf_cursor_last_error(struct MiniGrafCursor *cursor);
 
-// Close a cursor and free it.
+// Close a cursor and free it, also after `minigraf_close` of its database.
 void minigraf_cursor_free(struct MiniGrafCursor *cursor);
 
 // Parse and validate a `(query ...)` once, for running many times with
@@ -167,7 +176,7 @@ char *minigraf_prepared_execute(struct MiniGrafPrepared *prepared, const char *b
 // Run a prepared query with `bindings_json` (as `minigraf_prepared_execute`)
 // and return a cursor over its rows; its answer is fixed when it opens.
 // Returns NULL on error (call `minigraf_prepared_last_error`). Free the cursor
-// with `minigraf_cursor_free`.
+// with `minigraf_cursor_free`, also after `minigraf_close` of its database.
 struct MiniGrafCursor *minigraf_prepared_query(struct MiniGrafPrepared *prepared,
                                                const char *bindings_json);
 
@@ -205,22 +214,23 @@ void minigraf_prepared_free(struct MiniGrafPrepared *prepared);
 // Stream every fact record that `filter_json` keeps: a JSON object with any of
 // `attributes`, `attribute_prefixes`, `entities` (UUID strings), `tx_from` and
 // `tx_to` (inclusive), `order` (`"tx"` or `"storage"`) and `window`; NULL keeps
-// every record. Checkpoints wait until the log ends or is freed. Returns NULL
-// on error (call `minigraf_last_error` on `handle`).
+// every record. Returns NULL on error (call `minigraf_last_error` on `handle`).
+// Free the log with `minigraf_fact_log_free`, also after `minigraf_close`.
 struct MiniGrafFactLog *minigraf_fact_log(struct MiniGrafDb *handle, const char *filter_json);
 
 // The next batch of at most `max_records` records (0 counts as 1) as a JSON
 // array of records: `{"entity", "attribute", "value": {"type", "value"},
 // "tx_count", "tx_id", "valid_from", "valid_to", "asserted"}`. Free it with
-// `minigraf_string_free`. Returns NULL at the end, or on error, when
-// `minigraf_fact_log_last_error` is not NULL.
+// `minigraf_string_free`. Returns NULL without error at the end or after
+// `minigraf_close` of its database. On error, returns NULL with
+// `minigraf_fact_log_last_error` not NULL.
 char *minigraf_fact_log_next_batch(struct MiniGrafFactLog *log, size_t max_records);
 
 // The error of the last `minigraf_fact_log_next_batch`, or NULL if it had
 // none. Valid until the next call on the log.
 const char *minigraf_fact_log_last_error(struct MiniGrafFactLog *log);
 
-// Close a fact log, releasing the database, and free it.
+// Close a fact log and free it, also after `minigraf_close` of its database.
 void minigraf_fact_log_free(struct MiniGrafFactLog *log);
 
 // Start building a new database at `path` from fact records (`STG-043` if it
@@ -276,16 +286,17 @@ void minigraf_udf_result(struct MiniGrafUdfContext *ctx, const char *value_json)
 // already run. A failing call stops the query with QRY-014.
 //
 // `destroy(user_data)` runs, if not NULL, when the last reference to the
-// function drops: after `minigraf_close` and after every cursor, fact log
-// and prepared query from the database is freed. Until then `user_data` must
-// stay valid. A query sees the functions registered when it opened.
+// function drops. `minigraf_close` releases the references held by the database
+// and its cursors, fact logs and prepared queries. Until `destroy` runs,
+// `user_data` must stay valid. A query sees the functions registered when it opened.
 //
 // Threading: `f` runs on the thread that calls `minigraf_execute`, a cursor's
 // `minigraf_cursor_next_batch` or a prepared query, and queries on different
 // threads may call it at once: `f` and `user_data` must be safe to use from
 // any thread that queries the database. `destroy` runs on the thread that
 // drops the last reference. A callback may query, write to and register
-// functions on its own database, but must not close it.
+// functions on its own database, but must not close it. In a transaction
+// statement, such a close is refused with INT-001 in `minigraf_last_error`.
 int minigraf_register_predicate(struct MiniGrafDb *db,
                                 const char *name,
                                 minigraf_predicate_fn f,
