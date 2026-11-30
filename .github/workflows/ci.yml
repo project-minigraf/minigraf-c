@@ -1,23 +1,51 @@
-name: CI
+name: C CI
 
 on:
   push:
-    branches: [main, v3]
+    branches: [main, v2.x, v3]
   pull_request:
   workflow_call:
     inputs:
       ref:
-        description: 'Git ref to test (release.yml passes the pinned release tag)'
+        description: Source commit (independent of the workflow commit)
         required: false
         type: string
         default: ''
       version:
-        description: 'Version in the archive names (release.yml passes the release version)'
+        description: Archive version (unprefixed SemVer)
         required: false
         type: string
         default: '0.0.0-ci'
+      prepared-artifact:
+        description: Prepared source bundle and release plan
+        required: false
+        type: string
+        default: ''
+      artifact-suffix:
+        description: Preparation attempt, retained when only failed jobs are retried
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
+  release-fixtures:
+    name: Release helper fixtures
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s .github/release -v
+      - run: python -m unittest discover -s .github -p test_c_release.py -v
+
   test:
     name: C tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -28,49 +56,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test -- --nocapture
-
-  # Compiles a C program against include/minigraf.h and the static library and
-  # runs it, so the header and the C calling convention are tested, not only Rust.
-  c-smoke:
-    name: C smoke test (ubuntu-latest)
-    timeout-minutes: 10
-    runs-on: ubuntu-latest
-    steps:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      - name: Compile and run ETL and incoming-reference C checks with AddressSanitizer
-        run: |
-          gcc -std=c99 -Wall -Wextra -Werror -g -fsanitize=address -fno-omit-frame-pointer \
-            -Iinclude tests/c/etl_smoke.c \
-            target/release/libminigraf.a -lpthread -ldl -lm -o etl_smoke
-          dir=$(mktemp -d)
-          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 timeout 30 ./etl_smoke "$dir"
-
-  check-header-drift:
-    name: Verify minigraf.h is up to date
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
         with:
-          ref: ${{ inputs.ref }}
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/c_release.py materialize
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install cbindgen
-        run: cargo install cbindgen --version 0.29.2 --locked
-      - name: Regenerate header
-        run: |
-          cbindgen --config cbindgen.toml \
-                   --crate minigraf-c-shim \
-                   --output /tmp/minigraf_generated.h
-      - name: Fail if header has drifted
-        run: |
-          diff include/minigraf.h /tmp/minigraf_generated.h || \
-          (echo "minigraf.h is out of date — run cbindgen locally and commit the result" && exit 1)
+      - name: Verify resolved source before building
+        run: python W/.github/c_release.py guard
+      - name: Build and test
+        run: python W/.github/c_release.py test
 
   package:
     name: Package
@@ -78,9 +87,9 @@ jobs:
     with:
       ref: ${{ inputs.ref }}
       version: ${{ inputs.version || '0.0.0-ci' }}
+      prepared-artifact: ${{ inputs.prepared-artifact || '' }}
+      artifact-suffix: ${{ inputs.artifact-suffix || '' }}
 
-  # Unpacks this platform's archive and compiles and runs the README quick
-  # start and the consumer contract against it, as a user would.
   consumer:
     name: Consumer test (${{ matrix.os }})
     needs: package
@@ -92,16 +101,46 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/c_release.py materialize
       - uses: actions/download-artifact@v4
         with:
-          pattern: dist-*
+          github-token: ${{ github.token }}
+          pattern: dist-archive-${{ inputs.artifact-suffix || github.run_attempt }}-*
           path: dist
+          merge-multiple: true
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
-      - name: Run consumer test
-        shell: bash
-        run: bash consumer-test/run.sh local dist ${{ inputs.version || '0.0.0-ci' }}
+      - name: Run source line's consumer contract
+        env:
+          VERSION: ${{ inputs.version || '0.0.0-ci' }}
+          LEG: ${{ matrix.os }}
+        run: python W/.github/c_release.py consumer
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: consumer-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.os }}
+          path: receipts/*.json
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 90
 
   readme-sync:
     name: README quick start matches the consumer test
@@ -109,5 +148,104 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
-      - run: python3 -I consumer-test/readme_sync.py README.md consumer-test/quickstart.c
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/c_release.py materialize
+      - working-directory: source
+        run: python -I consumer-test/readme_sync.py README.md consumer-test/quickstart.c
+
+  c-smoke:
+    name: C ETL smoke test (ASan, when supported by source)
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/c_release.py materialize
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Require ETL checks on the 3.x source tree
+        id: etl
+        run: python W/.github/c_release.py etl
+      - if: steps.etl.outputs.required == 'true'
+        run: python W/.github/c_release.py guard
+      - if: steps.etl.outputs.required == 'true'
+        run: python W/.github/c_release.py build --cargo-args build --release
+      - name: Compile and run ETL and incoming-reference checks
+        if: steps.etl.outputs.required == 'true'
+        working-directory: source
+        run: |
+          gcc -std=c99 -Wall -Wextra -Werror -g -fsanitize=address -fno-omit-frame-pointer \
+            -Iinclude tests/c/etl_smoke.c \
+            target/release/libminigraf.a -lpthread -ldl -lm -o etl_smoke
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir" etl_smoke' EXIT
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 timeout 30 ./etl_smoke "$dir"
+
+  check-header-drift:
+    name: Verify minigraf.h is up to date
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/c_release.py materialize
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python W/.github/c_release.py guard
+      - run: cargo install cbindgen --version 0.29.2 --locked
+      - working-directory: source
+        run: |
+          cargo metadata --locked --all-features --format-version 1 > "$RUNNER_TEMP/cargo-metadata.json"
+          cbindgen --config cbindgen.toml --crate minigraf-c-shim --metadata "$RUNNER_TEMP/cargo-metadata.json" --output "$RUNNER_TEMP/minigraf_generated.h"
+          diff include/minigraf.h "$RUNNER_TEMP/minigraf_generated.h"
+      - run: python W/.github/c_release.py guard
