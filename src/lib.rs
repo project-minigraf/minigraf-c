@@ -91,18 +91,22 @@ pub struct MiniGrafDb {
     /// Every prepared query made from this handle, emptied when it is closed
     /// so that none keeps the file open. Shared with the prepared queries,
     /// which list the queries their setters derive in it.
-    prepared: Arc<Registry>,
+    prepared: Arc<Registry<minigraf::PreparedQuery>>,
+    cursors: Arc<Registry<minigraf::Cursor>>,
+    fact_logs: Arc<Registry<minigraf::FactLog>>,
     /// Every write transaction begun on this handle, rolled back when it is
     /// closed (minigraf#824).
     transactions: Arc<TxRegistry>,
 }
 
-/// The prepared queries of one handle, by weak reference; `None` once the
-/// handle is closed, so that no query is listed after it.
+/// Dependents of one handle, by weak reference; `None` once closed.
 /// cbindgen:ignore
-type Registry = Mutex<Option<Vec<Weak<PreparedSlot>>>>;
+type Registry<T> = Mutex<Option<Vec<Weak<Slot<T>>>>>;
 
-fn new_registry() -> Arc<Registry> {
+/// cbindgen:ignore
+type Slot<T> = Mutex<Option<T>>;
+
+fn new_registry<T>() -> Arc<Registry<T>> {
     Arc::new(Mutex::new(Some(Vec::new())))
 }
 
@@ -115,39 +119,39 @@ impl Drop for MiniGrafDb {
             Err(_) => None,
         };
         for slot in open.into_iter().flatten().filter_map(|w| w.upgrade()) {
-            if let Ok(mut tx) = slot.lock()
+            if let Ok(mut tx) = slot.tx.lock()
                 && let Some(tx) = tx.take()
             {
                 tx.rollback();
             }
         }
-        // A prepared query holds the file open too (core's PreparedQuery keeps
-        // the storage), so release every one before the database itself.
-        let listed = match self.prepared.lock() {
-            Ok(mut guard) => guard.take(),
-            Err(_) => None,
-        };
-        for slot in listed.into_iter().flatten().filter_map(|w| w.upgrade()) {
-            if let Ok(mut q) = slot.lock() {
-                *q = None;
-            }
+        release(&self.prepared);
+        release(&self.cursors);
+        release(&self.fact_logs);
+    }
+}
+
+fn release<T>(registry: &Registry<T>) {
+    let listed = match registry.lock() {
+        Ok(mut guard) => guard.take(),
+        Err(_) => None,
+    };
+    for slot in listed.into_iter().flatten().filter_map(|w| w.upgrade()) {
+        if let Ok(mut value) = slot.lock() {
+            *value = None;
         }
     }
 }
 
-/// List `query` in `registry` and return its slot; `API-018` if the handle
-/// is closed.
-fn register(
-    registry: &Registry,
-    query: minigraf::PreparedQuery,
-) -> Result<Arc<PreparedSlot>, MinigrafError> {
+/// List `value` in `registry`; `API-018` if the handle is closed.
+fn register<T>(registry: &Registry<T>, value: T) -> Result<Arc<Slot<T>>, MinigrafError> {
     let mut guard = registry
         .lock()
         .map_err(|_| MinigrafError::invalid_argument("database lock poisoned"))?;
     let listed = guard
         .as_mut()
         .ok_or_else(|| MinigrafError::closed("database"))?;
-    let slot = Arc::new(Mutex::new(Some(query)));
+    let slot = Arc::new(Mutex::new(Some(value)));
     listed.retain(|w| w.strong_count() > 0);
     listed.push(Arc::downgrade(&slot));
     Ok(slot)
@@ -209,6 +213,8 @@ pub extern "C" fn minigraf_open(path: *const c_char) -> *mut MiniGrafDb {
             db: Mutex::new(db),
             last_error: Mutex::new(None),
             prepared: new_registry(),
+            cursors: new_registry(),
+            fact_logs: new_registry(),
             transactions: new_tx_registry(),
         })),
         Err(_) => std::ptr::null_mut(),
@@ -223,18 +229,42 @@ pub extern "C" fn minigraf_open_in_memory() -> *mut MiniGrafDb {
             db: Mutex::new(db),
             last_error: Mutex::new(None),
             prepared: new_registry(),
+            cursors: new_registry(),
+            fact_logs: new_registry(),
             transactions: new_tx_registry(),
         })),
         Err(_) => std::ptr::null_mut(),
     }
 }
 
-/// Close a database and free all associated memory.
+/// Close and free the database, rolling back open transactions and releasing
+/// its prepared queries, cursors (including prepared-query cursors) and fact
+/// logs. Their handles must still be freed with their respective free functions.
+/// Released cursors and logs return NULL without error from next_batch;
+/// prepared queries and finished transactions report API-018.
+///
+/// From a user function in a running statement of this database's transaction,
+/// close does nothing and sets INT-001 (call `minigraf_last_error`). The database
+/// remains open and must be closed later. NULL is a no-op.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_close(handle: *mut MiniGrafDb) {
-    if !handle.is_null() {
-        unsafe { drop(Box::from_raw(handle)) };
+    if handle.is_null() {
+        return;
     }
+    let db = unsafe { &*handle };
+    let reentered = match db.transactions.lock() {
+        Ok(guard) => guard
+            .iter()
+            .flatten()
+            .filter_map(Weak::upgrade)
+            .any(|slot| slot.in_own_statement()),
+        Err(_) => false,
+    };
+    if reentered {
+        db.set_error(tx_reentered());
+        return;
+    }
+    unsafe { drop(Box::from_raw(handle)) };
 }
 
 // ─── Execute ─────────────────────────────────────────────────────────────────
@@ -460,6 +490,8 @@ pub extern "C" fn minigraf_open_with_options(
             db: Mutex::new(db),
             last_error: Mutex::new(None),
             prepared: new_registry(),
+            cursors: new_registry(),
+            fact_logs: new_registry(),
             transactions: new_tx_registry(),
         })),
         Err(e) => {
@@ -487,14 +519,26 @@ pub extern "C" fn minigraf_current_tx_count(handle: *mut MiniGrafDb, out: *mut u
 
 pub struct MiniGrafCursor {
     vars: Vec<String>,
-    /// `None` after the end.
-    cursor: Mutex<Option<minigraf::Cursor>>,
+    cursor: Arc<Slot<minigraf::Cursor>>,
     last_error: LastError,
+}
+
+impl MiniGrafCursor {
+    fn new(
+        cursor: minigraf::Cursor,
+        registry: &Registry<minigraf::Cursor>,
+    ) -> Result<Self, MinigrafError> {
+        Ok(Self {
+            vars: cursor.vars().to_vec(),
+            cursor: register(registry, cursor)?,
+            last_error: LastError::default(),
+        })
+    }
 }
 
 /// Open a cursor over a `(query ...)`; its answer is fixed when it opens.
 /// Returns NULL on error (call `minigraf_last_error` on `handle`). Free the
-/// cursor with `minigraf_cursor_free`.
+/// cursor with `minigraf_cursor_free`, also after `minigraf_close`.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_query(
     handle: *mut MiniGrafDb,
@@ -510,15 +554,12 @@ pub extern "C" fn minigraf_query(
             handle
                 .core()
                 .and_then(|db| db.query(q).map_err(|e| e.to_string()))
-        });
+        })
+        .and_then(|cursor| MiniGrafCursor::new(cursor, &handle.cursors).map_err(|e| e.to_string()));
     match result {
         Ok(cursor) => {
             handle.clear_error();
-            Box::into_raw(Box::new(MiniGrafCursor {
-                vars: cursor.vars().to_vec(),
-                cursor: Mutex::new(Some(cursor)),
-                last_error: LastError::default(),
-            }))
+            Box::into_raw(Box::new(cursor))
         }
         Err(e) => {
             handle.set_error(e);
@@ -539,8 +580,9 @@ pub extern "C" fn minigraf_cursor_vars(cursor: *mut MiniGrafCursor) -> *mut c_ch
 
 /// The next batch of at most `max_rows` rows (0 counts as 1) as a JSON array of
 /// rows, encoded like `minigraf_execute`'s `results`; free it with
-/// `minigraf_string_free`. Returns NULL at the end, or on error, when
-/// `minigraf_cursor_last_error` is not NULL.
+/// `minigraf_string_free`. Returns NULL without error at the end or after
+/// `minigraf_close` of its database. On error, returns NULL with
+/// `minigraf_cursor_last_error` not NULL.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_cursor_next_batch(
     cursor: *mut MiniGrafCursor,
@@ -584,7 +626,7 @@ pub extern "C" fn minigraf_cursor_last_error(cursor: *mut MiniGrafCursor) -> *co
     unsafe { &*cursor }.last_error.as_ptr()
 }
 
-/// Close a cursor and free it.
+/// Close a cursor and free it, also after `minigraf_close` of its database.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_cursor_free(cursor: *mut MiniGrafCursor) {
     if !cursor.is_null() {
@@ -594,14 +636,11 @@ pub extern "C" fn minigraf_cursor_free(cursor: *mut MiniGrafCursor) {
 
 // ─── Prepared queries ─────────────────────────────────────────────────────────
 
-/// A prepared query, `None` once its database is closed.
-/// cbindgen:ignore
-type PreparedSlot = Mutex<Option<minigraf::PreparedQuery>>;
-
 pub struct MiniGrafPrepared {
-    slot: Arc<PreparedSlot>,
+    slot: Arc<Slot<minigraf::PreparedQuery>>,
     /// Its database's registry, where the setters list the queries they derive.
-    registry: Arc<Registry>,
+    registry: Arc<Registry<minigraf::PreparedQuery>>,
+    cursors: Arc<Registry<minigraf::Cursor>>,
     last_error: LastError,
 }
 
@@ -633,6 +672,7 @@ pub extern "C" fn minigraf_prepare(
             Box::into_raw(Box::new(MiniGrafPrepared {
                 slot,
                 registry: handle.prepared.clone(),
+                cursors: handle.cursors.clone(),
                 last_error: LastError::default(),
             }))
         }
@@ -674,7 +714,7 @@ pub extern "C" fn minigraf_prepared_execute(
 /// Run a prepared query with `bindings_json` (as `minigraf_prepared_execute`)
 /// and return a cursor over its rows; its answer is fixed when it opens.
 /// Returns NULL on error (call `minigraf_prepared_last_error`). Free the cursor
-/// with `minigraf_cursor_free`.
+/// with `minigraf_cursor_free`, also after `minigraf_close` of its database.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_prepared_query(
     prepared: *mut MiniGrafPrepared,
@@ -684,12 +724,10 @@ pub extern "C" fn minigraf_prepared_query(
         return std::ptr::null_mut();
     }
     let prepared = unsafe { &*prepared };
-    match prepared.run(bindings_json, |q, b| q.query(b)) {
-        Ok(cursor) => Box::into_raw(Box::new(MiniGrafCursor {
-            vars: cursor.vars().to_vec(),
-            cursor: Mutex::new(Some(cursor)),
-            last_error: LastError::default(),
-        })),
+    match prepared.run(bindings_json, |q, b| {
+        MiniGrafCursor::new(q.query(b)?, &prepared.cursors)
+    }) {
+        Ok(cursor) => Box::into_raw(Box::new(cursor)),
         Err(()) => std::ptr::null_mut(),
     }
 }
@@ -766,6 +804,7 @@ fn derive(
         Ok(slot) => Box::into_raw(Box::new(MiniGrafPrepared {
             slot,
             registry: prepared.registry.clone(),
+            cursors: prepared.cursors.clone(),
             last_error: LastError::default(),
         })),
         Err(e) => {
@@ -1111,16 +1150,15 @@ impl FactFilterJson {
 // ─── Fact log ─────────────────────────────────────────────────────────────────
 
 pub struct MiniGrafFactLog {
-    /// `None` after the end, which releases the database.
-    log: Mutex<Option<minigraf::FactLog>>,
+    log: Arc<Slot<minigraf::FactLog>>,
     last_error: LastError,
 }
 
 /// Stream every fact record that `filter_json` keeps: a JSON object with any of
 /// `attributes`, `attribute_prefixes`, `entities` (UUID strings), `tx_from` and
 /// `tx_to` (inclusive), `order` (`"tx"` or `"storage"`) and `window`; NULL keeps
-/// every record. Checkpoints wait until the log ends or is freed. Returns NULL
-/// on error (call `minigraf_last_error` on `handle`).
+/// every record. Returns NULL on error (call `minigraf_last_error` on `handle`).
+/// Free the log with `minigraf_fact_log_free`, also after `minigraf_close`.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_fact_log(
     handle: *mut MiniGrafDb,
@@ -1137,12 +1175,13 @@ pub extern "C" fn minigraf_fact_log(
             handle
                 .core()
                 .and_then(|db| db.fact_log(&filter).map_err(|e| e.to_string()))
-        });
+        })
+        .and_then(|log| register(&handle.fact_logs, log).map_err(|e| e.to_string()));
     match result {
         Ok(log) => {
             handle.clear_error();
             Box::into_raw(Box::new(MiniGrafFactLog {
-                log: Mutex::new(Some(log)),
+                log,
                 last_error: LastError::default(),
             }))
         }
@@ -1156,8 +1195,9 @@ pub extern "C" fn minigraf_fact_log(
 /// The next batch of at most `max_records` records (0 counts as 1) as a JSON
 /// array of records: `{"entity", "attribute", "value": {"type", "value"},
 /// "tx_count", "tx_id", "valid_from", "valid_to", "asserted"}`. Free it with
-/// `minigraf_string_free`. Returns NULL at the end, or on error, when
-/// `minigraf_fact_log_last_error` is not NULL.
+/// `minigraf_string_free`. Returns NULL without error at the end or after
+/// `minigraf_close` of its database. On error, returns NULL with
+/// `minigraf_fact_log_last_error` not NULL.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_fact_log_next_batch(
     log: *mut MiniGrafFactLog,
@@ -1205,7 +1245,7 @@ pub extern "C" fn minigraf_fact_log_last_error(log: *mut MiniGrafFactLog) -> *co
     unsafe { &*log }.last_error.as_ptr()
 }
 
-/// Close a fact log, releasing the database, and free it.
+/// Close a fact log and free it, also after `minigraf_close` of its database.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_fact_log_free(log: *mut MiniGrafFactLog) {
     if !log.is_null() {
@@ -1541,16 +1581,17 @@ fn required<T>(f: Option<T>, what: &str) -> Result<T, String> {
 /// already run. A failing call stops the query with QRY-014.
 ///
 /// `destroy(user_data)` runs, if not NULL, when the last reference to the
-/// function drops: after `minigraf_close` and after every cursor, fact log
-/// and prepared query from the database is freed. Until then `user_data` must
-/// stay valid. A query sees the functions registered when it opened.
+/// function drops. `minigraf_close` releases the references held by the database
+/// and its cursors, fact logs and prepared queries. Until `destroy` runs,
+/// `user_data` must stay valid. A query sees the functions registered when it opened.
 ///
 /// Threading: `f` runs on the thread that calls `minigraf_execute`, a cursor's
 /// `minigraf_cursor_next_batch` or a prepared query, and queries on different
 /// threads may call it at once: `f` and `user_data` must be safe to use from
 /// any thread that queries the database. `destroy` runs on the thread that
 /// drops the last reference. A callback may query, write to and register
-/// functions on its own database, but must not close it.
+/// functions on its own database, but must not close it. In a transaction
+/// statement, such a close is refused with INT-001 in `minigraf_last_error`.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_register_predicate(
     db: *mut MiniGrafDb,
@@ -1691,9 +1732,21 @@ pub extern "C" fn minigraf_register_aggregate(
 
 // ─── Write transactions (minigraf#824) ────────────────────────────────────────
 
-/// An open transaction, `None` once finished.
-/// cbindgen:ignore
-type TxSlot = Mutex<Option<minigraf::OwnedWriteTransaction>>;
+struct TxSlot {
+    tx: Mutex<Option<minigraf::OwnedWriteTransaction>>,
+    /// Shared with close so a callback cannot wait on its own statement.
+    running: Mutex<Option<std::thread::ThreadId>>,
+}
+
+impl TxSlot {
+    /// Whether this thread is running a statement of this transaction. Only
+    /// the thread that set `running` can read its own id there, so the answer
+    /// cannot change under the caller. Checked before `tx` is locked:
+    /// another thread's call passes and waits for the statement.
+    fn in_own_statement(&self) -> bool {
+        *self.running.lock().unwrap_or_else(|e| e.into_inner()) == Some(std::thread::current().id())
+    }
+}
 
 /// The transactions of one handle, by weak reference; `None` once the handle
 /// is closed, so that no transaction is listed after it.
@@ -1733,13 +1786,9 @@ impl TxOptionsJson {
 pub struct MiniGrafTx {
     slot: Arc<TxSlot>,
     last_error: LastError,
-    /// The thread running a statement of this transaction, which holds
-    /// `slot` meanwhile. A call from that thread comes from a user function
-    /// of the statement and would wait for `slot` forever (minigraf#886).
-    running: Mutex<Option<std::thread::ThreadId>>,
 }
 
-/// Clears `MiniGrafTx::running` when the statement ends, also by a panic.
+/// Clears `TxSlot::running` when the statement ends, also by a panic.
 struct Running<'a>(&'a Mutex<Option<std::thread::ThreadId>>);
 
 impl Drop for Running<'_> {
@@ -1766,17 +1815,17 @@ impl MiniGrafTx {
         &self,
         f: impl FnOnce(&mut minigraf::OwnedWriteTransaction) -> Result<T, MinigrafError>,
     ) -> Option<T> {
-        if self.in_own_statement() {
+        if self.slot.in_own_statement() {
             return self.outcome(Err(tx_reentered()));
         }
-        let result = match self.slot.lock() {
+        let result = match self.slot.tx.lock() {
             Ok(mut guard) => match guard.as_mut() {
                 Some(tx) => {
                     // Declared after `guard`, so cleared before `slot` is
                     // released.
-                    *self.running.lock().unwrap_or_else(|e| e.into_inner()) =
+                    *self.slot.running.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(std::thread::current().id());
-                    let _running = Running(&self.running);
+                    let _running = Running(&self.slot.running);
                     f(tx).map_err(|e| e.to_string())
                 }
                 None => Err(tx_finished()),
@@ -1784,14 +1833,6 @@ impl MiniGrafTx {
             Err(_) => Err("transaction lock poisoned".to_string()),
         };
         self.outcome(result)
-    }
-
-    /// Whether this thread is running a statement of this transaction. Only
-    /// the thread that set `running` can read its own id there, so the answer
-    /// cannot change under the caller. Checked before `slot` is locked:
-    /// another thread's call passes and waits for the statement.
-    fn in_own_statement(&self) -> bool {
-        *self.running.lock().unwrap_or_else(|e| e.into_inner()) == Some(std::thread::current().id())
     }
 
     fn outcome<T>(&self, result: Result<T, String>) -> Option<T> {
@@ -1851,7 +1892,10 @@ pub extern "C" fn minigraf_begin_write(
                 tx.rollback();
                 return Err(MinigrafError::closed("database").to_string());
             };
-            let slot = Arc::new(Mutex::new(Some(tx)));
+            let slot = Arc::new(TxSlot {
+                tx: Mutex::new(Some(tx)),
+                running: Mutex::new(None),
+            });
             listed.retain(|w| w.strong_count() > 0);
             listed.push(Arc::downgrade(&slot));
             Ok(slot)
@@ -1862,7 +1906,6 @@ pub extern "C" fn minigraf_begin_write(
             Box::into_raw(Box::new(MiniGrafTx {
                 slot,
                 last_error: LastError::default(),
-                running: Mutex::new(None),
             }))
         }
         Err(e) => {
@@ -1912,10 +1955,10 @@ pub extern "C" fn minigraf_tx_commit(tx: *mut MiniGrafTx) -> c_int {
         return -1;
     }
     let tx = unsafe { &*tx };
-    if tx.in_own_statement() {
+    if tx.slot.in_own_statement() {
         return tx.outcome::<()>(Err(tx_reentered())).map_or(-1, |()| 0);
     }
-    let result = match tx.slot.lock() {
+    let result = match tx.slot.tx.lock() {
         Ok(mut guard) => match guard.take() {
             Some(t) => t.commit().map_err(|e| e.to_string()),
             None => Err(tx_finished()),
@@ -1934,11 +1977,11 @@ pub extern "C" fn minigraf_tx_rollback(tx: *mut MiniGrafTx) -> c_int {
         return -1;
     }
     let tx = unsafe { &*tx };
-    if tx.in_own_statement() {
+    if tx.slot.in_own_statement() {
         tx.last_error.set(tx_reentered());
         return -1;
     }
-    if let Ok(mut guard) = tx.slot.lock()
+    if let Ok(mut guard) = tx.slot.tx.lock()
         && let Some(t) = guard.take()
     {
         t.rollback();
@@ -3307,7 +3350,7 @@ mod tests {
     }
 
     #[test]
-    fn destroy_waits_for_every_cursor() {
+    fn close_releases_cursor_user_functions() {
         let db = udf_db();
         let counts = counts();
         assert_eq!(register_even(db, "even?", Some(is_even), counts), 0);
@@ -3326,20 +3369,12 @@ mod tests {
         let grouped = minigraf_query(db, q.as_ptr());
         assert!(!filtered.is_null() && !grouped.is_null());
         minigraf_close(db);
-        assert_eq!(
-            counts.destroyed.load(SeqCst),
-            0,
-            "a cursor still holds both functions"
-        );
-        assert!(take(minigraf_cursor_next_batch(filtered, 1)).is_some());
-        // Freed before its first batch: every accumulator it made is freed.
+        assert_eq!(counts.destroyed.load(SeqCst), 2);
+        assert_eq!(counts.freed.load(SeqCst), counts.accs.load(SeqCst));
+        assert!(minigraf_cursor_next_batch(filtered, 1).is_null());
+        assert!(minigraf_cursor_last_error(filtered).is_null());
         minigraf_cursor_free(grouped);
         assert_eq!(counts.freed.load(SeqCst), counts.accs.load(SeqCst));
-        assert_eq!(
-            counts.destroyed.load(SeqCst),
-            0,
-            "the other cursor still holds them"
-        );
         minigraf_cursor_free(filtered);
         assert_eq!(counts.destroyed.load(SeqCst), 2);
     }
@@ -4033,6 +4068,68 @@ mod tests {
         minigraf_close(db);
     }
 
+    unsafe extern "C" fn closes_its_db(
+        _: *mut MiniGrafUdfContext,
+        user_data: *mut c_void,
+        _: *const c_char,
+    ) -> c_int {
+        let db = user_data.cast::<MiniGrafDb>();
+        minigraf_close(db);
+        let error = minigraf_last_error(db);
+        c_int::from(
+            !error.is_null()
+                && unsafe { CStr::from_ptr(error) }
+                    .to_bytes()
+                    .starts_with(b"[INT-001]"),
+        )
+    }
+
+    #[test]
+    fn close_from_transaction_statement_is_refused() {
+        for begin_on_worker in [false, true] {
+            let db = tx_db();
+            assert_eq!(
+                minigraf_register_predicate(
+                    db,
+                    c("closes-db?").as_ptr(),
+                    Some(closes_its_db),
+                    db.cast(),
+                    None
+                ),
+                0
+            );
+            let tx = if begin_on_worker {
+                std::ptr::null_mut()
+            } else {
+                begin(db, None)
+            };
+            let (db, tx) = (Ptr(db), Ptr(tx));
+            let (result, _recv) = within(STUCK, move || {
+                let tx = if begin_on_worker {
+                    begin(db.get(), None)
+                } else {
+                    tx.get()
+                };
+                tx_exec(tx, r#"(transact [[:carol :person/name "Carol"]])"#).expect("stage write");
+                let rows = tx_exec(
+                    tx,
+                    "(query [:find ?n :where [?e :person/name ?n] [(closes-db? ?n)]])",
+                );
+                (Ptr(tx), rows)
+            });
+            let (tx, rows) = result.expect("close from a transaction callback must not deadlock");
+            assert_eq!(
+                names_of(&rows.expect("statement succeeds after refused close")),
+                ["Alice", "Bob", "Carol"]
+            );
+            assert_eq!(db_code(db.get()), "INT-001");
+            assert_eq!(minigraf_tx_commit(tx.get()), 0);
+            minigraf_tx_free(tx.get());
+            assert_eq!(db_names(db.get()), ["Alice", "Bob", "Carol"]);
+            minigraf_close(db.get());
+        }
+    }
+
     /// Calls the transaction whose statement runs it (minigraf#886): 1 if
     /// every call was refused with INT-001, else 0.
     unsafe extern "C" fn calls_its_tx(
@@ -4385,7 +4482,7 @@ mod tests {
         let tx = Ptr(tx);
         let (started, recv_started) = std::sync::mpsc::channel();
         let (done, recv_done) = std::sync::mpsc::channel();
-        let guard = unsafe { &*tx.get() }.slot.lock().expect("lock");
+        let guard = unsafe { &*tx.get() }.slot.tx.lock().expect("lock");
         let worker = std::thread::spawn(move || {
             started.send(()).unwrap();
             assert_incoming(tx.get());
@@ -4497,7 +4594,7 @@ mod tests {
         let db = minigraf_open_in_memory();
         let tx = Ptr(begin(db, None));
         let failed = std::thread::spawn(move || {
-            let _guard = unsafe { &*tx.get() }.slot.lock().expect("lock");
+            let _guard = unsafe { &*tx.get() }.slot.tx.lock().expect("lock");
             panic!("poison the transaction lock");
         })
         .join();

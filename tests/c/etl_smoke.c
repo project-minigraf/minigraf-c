@@ -13,6 +13,69 @@ static int starts_with(const char *s, const char *prefix) {
     return s != NULL && strncmp(s, prefix, strlen(prefix)) == 0;
 }
 
+static void close_releases_readers(const char *dir) {
+    const char *query = "(query [:find ?n :where [?e :n ?n] :order-by [?n :asc]])";
+    for (int kind = 0; kind < 4; kind++) {
+        char path[4096];
+        snprintf(path, sizeof path, "%s/close-%d.graph", dir, kind);
+        MiniGrafDb *db = minigraf_open(path);
+        CHECK(db != NULL, "open for close readers");
+        char *written = minigraf_execute(db, "(transact [[:a :n 1] [:b :n 2]])");
+        CHECK(written != NULL, "write close readers fixture");
+        minigraf_string_free(written);
+        CHECK(minigraf_checkpoint(db) == 0, "checkpoint close readers fixture");
+
+        MiniGrafCursor *cursors[3] = {NULL, NULL, NULL};
+        MiniGrafFactLog *logs[3] = {NULL, NULL, NULL};
+        MiniGrafPrepared *prepared = NULL;
+        if (kind == 1 || kind == 2) {
+            prepared = minigraf_prepare(db, query);
+            CHECK(prepared != NULL, "prepare close readers");
+            if (kind == 2) {
+                MiniGrafPrepared *derived = minigraf_prepared_with_max_iterations(prepared, 10);
+                CHECK(derived != NULL, "derive close readers");
+                minigraf_prepared_free(prepared);
+                prepared = derived;
+            }
+        }
+        for (int i = 0; i < 3; i++) {
+            if (kind == 3) {
+                logs[i] = minigraf_fact_log(db, NULL);
+                CHECK(logs[i] != NULL, "open log before close");
+            } else {
+                cursors[i] = prepared ? minigraf_prepared_query(prepared, NULL) : minigraf_query(db, query);
+                CHECK(cursors[i] != NULL, "open cursor before close");
+            }
+        }
+        minigraf_prepared_free(prepared);
+        char *batch = kind == 3 ? minigraf_fact_log_next_batch(logs[1], 1)
+                               : minigraf_cursor_next_batch(cursors[1], 1);
+        CHECK(batch != NULL, "partially consume reader before close");
+        if (kind != 3) CHECK(batch != NULL && strcmp(batch, "[[1]]") == 0, "first ordered row");
+        minigraf_string_free(batch);
+        minigraf_cursor_free(cursors[2]);
+        minigraf_fact_log_free(logs[2]);
+
+        minigraf_close(db);
+        MiniGrafDb *reopened = minigraf_open(path);
+        CHECK(reopened != NULL, "reopen immediately with readers still allocated");
+        for (int i = 0; i < 2; i++) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                batch = kind == 3 ? minigraf_fact_log_next_batch(logs[i], 1)
+                                 : minigraf_cursor_next_batch(cursors[i], 1);
+                CHECK(batch == NULL, "released reader returns NULL");
+                minigraf_string_free(batch);
+                CHECK(kind == 3 ? minigraf_fact_log_last_error(logs[i]) == NULL
+                                : minigraf_cursor_last_error(cursors[i]) == NULL,
+                      "released reader has no error");
+            }
+            minigraf_cursor_free(cursors[i]);
+            minigraf_fact_log_free(logs[i]);
+        }
+        minigraf_close(reopened);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <dir>\n", argv[0]);
@@ -105,6 +168,7 @@ int main(int argc, char **argv) {
     minigraf_close(reopened);
     minigraf_prepared_free(pq);
 
+    close_releases_readers(argv[1]);
     failures += incoming_refs_test(argv[1]);
 
     if (failures > 0) {

@@ -49,8 +49,10 @@ Compile, from the unpacked archive:
 - Databases must be closed with `minigraf_close`; cursors, fact logs, log writers and
   prepared queries must be freed with `minigraf_cursor_free`, `minigraf_fact_log_free`,
   `minigraf_log_writer_free` and `minigraf_prepared_free`. `minigraf_close` releases
-  the database's prepared queries (later calls fail with `API-018`), but each must
-  still be freed.
+  the database's prepared queries (later calls fail with `API-018`), cursors
+  (including prepared-query cursors) and fact logs, so its path can be reopened
+  immediately. Released cursors and logs return NULL without error from
+  `next_batch`. Each handle must still be freed, which is safe after close.
 - Strings returned by the `*_last_error` functions belong to the object and are valid
   until its next call. Every error message starts with its code, such as `[API-015]`.
 - Incoming-reference results own their strings until `minigraf_incoming_refs_free`;
@@ -68,7 +70,7 @@ Compile, from the unpacked archive:
 | `minigraf_string_free(s)` | Free a string returned by `execute` |
 | `minigraf_checkpoint(db)` | Flush WAL to disk; returns 0 on success |
 | `minigraf_last_error(db)` | Return last error message (valid until next call) |
-| `minigraf_close(db)` | Close the database and free all memory |
+| `minigraf_close(db)` | Close the database and release its dependents; their handles must still be freed |
 | `minigraf_open_with_options(path, options_json, &err)` | Open with options (`read_only`, `page_cache_size`, `allow_unlocked`, `wal_checkpoint_threshold`, `max_derived_facts`, `max_results`, `synchronous`: `"full"`/`"normal"`, `query_memory_limit`: bytes one query may hold, else `QRY-012`, default no limit, `allow_overrides`, `transaction_chunk_facts`, `max_iterations`: see below); NULL options = defaults; on error returns NULL and stores the message in `err` |
 | `minigraf_overridable_defaults()` | The override list used when `allow_overrides` is absent, as a JSON array; free it with `minigraf_string_free` |
 | `minigraf_current_tx_count(db, &out)` | The transaction counter `:as-of N` compares against |
@@ -219,8 +221,8 @@ char *r = minigraf_execute(db,
   `init` returns NULL; and when `finish` sets no result, JSON that is not a typed value, or a
   `ref` whose value is not a UUID. A `ctx` is valid only during the call it was passed to.
 - **Lifecycle.** `destroy(user_data)`, if not NULL, runs when the last reference to the
-  function drops: after `minigraf_close` and after every cursor, fact log and prepared query
-  from the database is freed. Until then `user_data` must stay valid. A registration that
+  function drops. `minigraf_close` releases the references held by the database and its
+  cursors, fact logs and prepared queries. Until `destroy` runs, `user_data` must stay valid. A registration that
   fails (`API-017` for a NULL argument, `INT-040` for a name that is taken) runs `destroy`
   before it returns. `acc_free(acc)`, if not NULL, runs when the query drops the accumulator:
   after `finish`, on an error, or at an early `minigraf_cursor_free`. There is no
@@ -234,7 +236,8 @@ char *r = minigraf_execute(db,
 - **Cost.** Each call is one C function call and one JSON encoding of the value.
 - **Re-entry.** A callback may query the same database, open a cursor, write, or register
   another function: no lock of the handle is held while the core runs. A callback must not
-  close the database it runs on.
+  close the database it runs on. In a transaction statement, such a close is refused
+  with `INT-001` in `minigraf_last_error(db)` and leaves the database open.
 
 ## Write transactions
 
@@ -271,6 +274,9 @@ minigraf_tx_free(tx); /* rolls back if it is still open */
   Commit is always explicit.
 - `minigraf_close(db)` rolls back an open transaction and finishes it (API-018
   afterwards). Its `MiniGrafTx*` must still be freed, which is safe after the close.
+  Close from a user function in a running statement of that transaction does nothing
+  and sets `INT-001` in `minigraf_last_error(db)`; close the database after the statement
+  returns. This also applies when the statement runs on a different thread from begin.
 - A transaction handle may be used from several threads; each call runs whole.
 - An open transaction holds the database's write lock until it finishes, so end every
   transaction explicitly or through `minigraf_tx_free`. On the thread that began it, database
