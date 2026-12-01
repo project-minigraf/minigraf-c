@@ -6,163 +6,303 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version tag (e.g. v1.2.0)'
+        description: Full core tag (e.g. v3.0.0-alpha or v2.0.13)
         required: true
+        type: string
+      rehearsal:
+        description: Build and test without changing public refs or packages
+        type: boolean
+        default: false
+      source_alias:
+        description: Rehearsal only; physical source branch before the move (v3 or main)
+        type: string
+        default: ''
+      candidate:
+        description: Rehearsal only; exact 40-character core SHA for the 3.x line
+        type: string
+        default: ''
 
 permissions:
-  contents: write
+  contents: read
+  actions: read
+
+concurrency:
+  group: binding-release-${{ github.event.client_payload.version || inputs.version }}
+  cancel-in-progress: false
+
+env:
+  GIT_CONFIG_COUNT: '2'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  GIT_CONFIG_KEY_1: core.eol
+  GIT_CONFIG_VALUE_1: lf
 
 jobs:
   prepare:
-    name: Pin version, commit, tag
+    name: Validate route and prepare source
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.ver.outputs.tag }}
-      semver: ${{ steps.ver.outputs.semver }}
-      sha: ${{ steps.commit.outputs.sha }}
+      attempt: ${{ steps.plan.outputs.attempt }}
+      tag: ${{ steps.plan.outputs.tag }}
+      semver: ${{ steps.plan.outputs.semver }}
+      source_sha: ${{ steps.plan.outputs.source_sha }}
+      prepared_sha: ${{ steps.prepare.outputs.prepared_sha }}
+      rehearsal: ${{ steps.plan.outputs.rehearsal }}
+      resume: ${{ steps.plan.outputs.resume }}
     steps:
       - uses: actions/checkout@v4
         with:
-          token: ${{ secrets.MINIGRAF_RELEASE_TOKEN }}
-
-      - id: ver
-        run: |
-          V="${{ github.event.client_payload.version || github.event.inputs.version }}"
-          echo "tag=$V" >> "$GITHUB_OUTPUT"
-          echo "semver=${V#v}" >> "$GITHUB_OUTPUT"
-
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate version and production entry point before selecting source
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python W/.github/c_release.py plan
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.plan.outputs.checkout_sha }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Convert dependency or authenticate original release
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python W/.github/c_release.py prepare
+      - if: always() && steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: prepared-${{ steps.plan.outputs.attempt }}
+          path: |
+            prepared/plan.json
+            prepared/source.bundle
+          if-no-files-found: error
+          retention-days: 90
 
-      - name: Wait for minigraf ${{ steps.ver.outputs.semver }} on crates.io
-        run: |
-          SEMVER="${{ steps.ver.outputs.semver }}"
-          echo "Waiting for minigraf@$SEMVER on crates.io..."
-          for i in $(seq 1 20); do
-            STATUS=$(curl -s "https://crates.io/api/v1/crates/minigraf/$SEMVER" \
-              -H "User-Agent: minigraf-binding/1.0" | python3 -c \
-              "import sys,json; d=json.load(sys.stdin); print(d.get('version',{}).get('num',''))" 2>/dev/null || echo "")
-            if [ "$STATUS" = "$SEMVER" ]; then
-              echo "minigraf@$SEMVER is live (attempt $i)"
-              exit 0
-            fi
-            echo "Attempt $i/20: not yet available, waiting 15s..."
-            sleep 15
-          done
-          echo "ERROR: minigraf@$SEMVER not found on crates.io after 5 minutes" >&2
-          exit 1
-      - name: Pin minigraf version in Cargo.toml
-        run: |
-          sed -i 's/^minigraf = "[^"]*"/minigraf = "=${{ steps.ver.outputs.semver }}"/' Cargo.toml
-          sed -i 's/\(minigraf = {[^}]*version = \"\)[^\"]*/\1=${{ steps.ver.outputs.semver }}/' Cargo.toml
-          cargo update --precise "${{ steps.ver.outputs.semver }}" minigraf
-
-      # Push the pin commit to a throwaway branch only. The tag and main are
-      # updated by the tag job, after the test job has passed on this commit.
-      - name: Commit and push release branch
-        id: commit
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: release ${{ steps.ver.outputs.tag }}"
-          else
-            echo "Cargo.toml already pinned, skipping commit"
-          fi
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          git push --force origin "HEAD:refs/heads/release/${{ steps.ver.outputs.tag }}"
-
-  # Run this binding's test suite against the exact pinned core version before
-  # anything becomes visible: no tag, no main update, no publish until it passes.
   test:
-    name: Test pinned release
+    name: Test prepared release
     needs: prepare
+    if: needs.prepare.outputs.resume != 'true'
     uses: ./.github/workflows/ci.yml
     with:
-      ref: ${{ needs.prepare.outputs.sha }}
-      # The archives are built and consumer-tested here with the release
-      # version in their names; publish uploads exactly these files.
+      ref: ${{ needs.prepare.outputs.source_sha }}
       version: ${{ needs.prepare.outputs.semver }}
+      prepared-artifact: prepared-${{ needs.prepare.outputs.attempt }}
+      artifact-suffix: ${{ needs.prepare.outputs.attempt }}
 
-  tag:
-    name: Push tag and update main
+  seal:
+    name: Seal tested release
     needs: [prepare, test]
+    if: needs.prepare.outputs.rehearsal != 'true' && needs.prepare.outputs.resume != 'true'
     runs-on: ubuntu-latest
+    outputs:
+      artifact_id: ${{ steps.save.outputs.artifact-id }}
+      artifact_digest: ${{ steps.save.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.prepare.outputs.sha }}
-          token: ${{ secrets.MINIGRAF_RELEASE_TOKEN }}
-          # Parent commit (= main) so git can verify the main push is a fast-forward.
-          fetch-depth: 2
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: prepared-${{ needs.prepare.outputs.attempt }}
+          path: prepared
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          pattern: dist-archive-${{ needs.prepare.outputs.attempt }}-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          pattern: consumer-${{ needs.prepare.outputs.attempt }}-*
+          path: receipts
+          merge-multiple: true
+      - run: python W/.github/c_release.py seal
+      - uses: actions/upload-artifact@v4
+        id: save
+        with:
+          name: tested-${{ needs.prepare.outputs.tag }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
 
-      - name: Push tag, fast-forward main, delete release branch
-        env:
-          TAG: ${{ needs.prepare.outputs.tag }}
-          SHA: ${{ needs.prepare.outputs.sha }}
-        run: |
-          EXISTING=$(git ls-remote origin "refs/tags/$TAG" | cut -f1)
-          if [ -z "$EXISTING" ]; then
-            REFS=("$SHA:refs/heads/main" "$SHA:refs/tags/$TAG")
-          elif [ "$EXISTING" = "$SHA" ]; then
-            echo "Tag $TAG already points at $SHA, skipping tag push"
-            REFS=("$SHA:refs/heads/main")
-          else
-            echo "::error::Tag $TAG already exists at $EXISTING, but the tested commit is $SHA. Delete the tag and re-run to release the tested commit."
-            exit 1
-          fi
-          # Atomic: main and the tag move together or not at all. Rejected if
-          # main moved during the release; re-run to re-pin on the new main.
-          git push --atomic origin "${REFS[@]}"
-          git push origin --delete "release/$TAG" \
-            || echo "::warning::Could not delete branch release/$TAG"
-
-  create-release:
-    name: Create GitHub Release
-    needs: [prepare, tag]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release view "${{ needs.prepare.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-          gh release create "${{ needs.prepare.outputs.tag }}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "minigraf-c ${{ needs.prepare.outputs.tag }}" \
-            --notes "C bindings for minigraf ${{ needs.prepare.outputs.tag }}. Download the library for your platform below."
-
-  publish:
-    name: Upload the tested archives to the release
-    needs: [prepare, test, create-release]
+  tag:
+    name: Publish immutable tag
+    needs: [prepare, test, seal]
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' &&
+      needs.prepare.outputs.rehearsal != 'true' &&
+      (needs.prepare.outputs.resume == 'true' ||
+       (needs.test.result == 'success' && needs.seal.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
+          fetch-depth: 0
+          path: source
+          token: ${{ secrets.MINIGRAF_RELEASE_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
       - uses: actions/download-artifact@v4
         with:
-          pattern: dist-*
-          path: dist
+          github-token: ${{ github.token }}
+          name: prepared-${{ needs.prepare.outputs.attempt }}
+          path: prepared
+      - if: needs.prepare.outputs.resume != 'true'
+        run: python W/.github/c_release.py materialize
+      - if: needs.prepare.outputs.resume != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          artifact-ids: ${{ needs.seal.outputs.artifact_id }}
           merge-multiple: true
-
-      - name: Upload to GitHub Release
+          path: evidence
+      - name: Fast-forward the selected branch and create its immutable tag atomically
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: |
-          ls -l dist
-          [ "$(ls dist | wc -l)" -eq 4 ] || { echo "::error::expected 4 archives"; exit 1; }
-          gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.seal.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.seal.outputs.artifact_digest }}
+        run: python W/.github/c_release.py tag
 
-  # Downloads the published archives and runs the consumer test on every
-  # platform; on failure the run fails and a release-broken issue is opened.
+  publish:
+    name: Reconcile GitHub release assets
+    needs: [prepare, tag]
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' && needs.tag.result == 'success' &&
+      needs.prepare.outputs.rehearsal != 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: c-release-publication
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: prepared-${{ needs.prepare.outputs.attempt }}
+          path: prepared
+      - name: Authenticate original evidence and compare every published digest
+        id: reconcile
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python W/.github/c_release.py publish
+
   verify-published:
     name: Verify the published archives
     needs: [prepare, publish]
+    if: >-
+      always() && !cancelled() && needs.prepare.result == 'success' && needs.publish.result == 'success' &&
+      needs.prepare.outputs.rehearsal != 'true'
     permissions:
       contents: read
       issues: write
     uses: ./.github/workflows/verify-published.yml
     with:
       version: ${{ needs.prepare.outputs.semver }}
-      ref: ${{ needs.prepare.outputs.tag }}
+      tag: ${{ needs.prepare.outputs.tag }}
+      ref: ${{ needs.prepare.outputs.prepared_sha }}
+      report-failure: false
+
+  rehearsal-summary:
+    name: Record rehearsal evidence
+    needs: [prepare, test]
+    if: always() && needs.prepare.outputs.rehearsal == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: prepared-${{ needs.prepare.outputs.attempt }}
+          path: prepared
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          pattern: dist-archive-${{ needs.prepare.outputs.attempt }}-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          pattern: consumer-${{ needs.prepare.outputs.attempt }}-*
+          path: receipts
+          merge-multiple: true
+      - if: needs.test.result == 'success'
+        run: python W/.github/c_release.py seal
+      - run: python W/.github/c_release.py summary
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rehearsal-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
+
+  report:
+    name: Report failed production release
+    needs: [prepare, test, seal, tag, publish, verify-published]
+    if: >
+      failure() && needs.prepare.outputs.rehearsal == 'false' &&
+      (needs.publish.result == 'failure' || needs.verify-published.result == 'failure' ||
+      needs.prepare.outputs.resume == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.semver }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh label create release-broken --repo "$REPO" --color B60205 \
+            --description "A release requires recovery" --force
+          TITLE="Release $TAG / C $VERSION failed"
+          BODY="Release or exact-version consumer verification failed. Run: $RUN_URL. Retry without deleting the tag."
+          NUMBER=$(gh issue list --repo "$REPO" --label release-broken --state open \
+            --search "\"$VERSION\" in:title" --json number -q '.[0].number')
+          if [ -n "$NUMBER" ]; then
+            gh issue comment "$NUMBER" --repo "$REPO" --body "$BODY"
+          else
+            gh issue create --repo "$REPO" --title "$TITLE" --label release-broken --body "$BODY"
+          fi

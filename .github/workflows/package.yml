@@ -1,7 +1,7 @@
 name: Package
 
 # Builds the release archives exactly as the release publishes them and uploads
-# each as dist-<platform>. Every archive has the same layout:
+# each as an Actions artifact. Every archive has the same layout:
 #   <shared library>        libminigraf.so | libminigraf.dylib | minigraf.dll
 #   minigraf.dll.lib        Windows only: the import library MSVC links against
 #   include/minigraf.h
@@ -17,6 +17,25 @@ on:
       version:
         required: true
         type: string
+      prepared-artifact:
+        required: false
+        type: string
+        default: ''
+      artifact-suffix:
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  GIT_CONFIG_COUNT: '2'
+  GIT_CONFIG_KEY_0: core.autocrlf
+  GIT_CONFIG_VALUE_0: 'false'
+  GIT_CONFIG_KEY_1: core.eol
+  GIT_CONFIG_VALUE_1: lf
 
 jobs:
   archive:
@@ -45,29 +64,53 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.workflow_sha }}
+          path: W
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
           ref: ${{ inputs.ref }}
-
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - if: inputs.prepared-artifact != ''
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          name: ${{ inputs.prepared-artifact }}
+          path: prepared
+      - if: inputs.prepared-artifact != ''
+        run: python W/.github/c_release.py materialize
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target == 'universal2' && 'aarch64-apple-darwin x86_64-apple-darwin' || matrix.target }}
 
-      - uses: actions/setup-python@v5
-        if: matrix.zig-target
-        with:
-          python-version: '3.x'
+      - name: Check resolved build graph and lockfile
+        env:
+          RUST_TARGETS: ${{ matrix.target == 'universal2' && 'aarch64-apple-darwin x86_64-apple-darwin' || matrix.target }}
+          PROVENANCE_FILE: source/dist/provenance-${{ matrix.os }}.json
+        run: python W/.github/c_release.py guard
+      - name: Validate archive version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: python W/.github/c_release.py archive-version
 
       - name: Install zig and cargo-zigbuild
         if: matrix.zig-target
-        run: pip install ziglang cargo-zigbuild
+        run: python -m pip install ziglang cargo-zigbuild
 
       - name: Build (Linux, zigbuild)
+        working-directory: source
         if: matrix.zig-target
         run: |
-          cargo zigbuild --release --lib --target ${{ matrix.zig-target }}
+          python ../W/.github/c_release.py build --source . --cargo-args zigbuild --release --lib --target ${{ matrix.zig-target }}
           mkdir -p stage
           cp target/${{ matrix.target }}/release/libminigraf.so stage/
 
       - name: Check glibc floor
+        working-directory: source
         if: matrix.zig-target
         run: |
           MAX=$(objdump -T stage/libminigraf.so | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)
@@ -81,12 +124,13 @@ jobs:
       # programs linked against it look for the library on the CI runner.
       # @rpath lets them find it through their own rpath, as the README says.
       - name: Build (universal2)
+        working-directory: source
         if: matrix.target == 'universal2'
         env:
           RUSTFLAGS: -C link-arg=-Wl,-install_name,@rpath/libminigraf.dylib
         run: |
-          cargo build --release --lib --target aarch64-apple-darwin
-          cargo build --release --lib --target x86_64-apple-darwin
+          python ../W/.github/c_release.py build --source . --cargo-args build --release --lib --target aarch64-apple-darwin
+          python ../W/.github/c_release.py build --source . --cargo-args build --release --lib --target x86_64-apple-darwin
           mkdir -p stage
           lipo -create \
             target/aarch64-apple-darwin/release/libminigraf.dylib \
@@ -103,14 +147,16 @@ jobs:
             || { echo "::error::install name is $ID, not @rpath/libminigraf.dylib"; exit 1; }
 
       - name: Build (Windows)
+        working-directory: source
         if: runner.os == 'Windows'
         shell: bash
         run: |
-          cargo build --release --lib --target ${{ matrix.target }}
+          python ../W/.github/c_release.py build --source . --cargo-args build --release --lib --target ${{ matrix.target }}
           mkdir -p stage
           cp target/${{ matrix.target }}/release/minigraf.dll target/${{ matrix.target }}/release/minigraf.dll.lib stage/
 
       - name: Stage header and licenses
+        working-directory: source
         shell: bash
         run: |
           mkdir -p stage/include
@@ -119,20 +165,27 @@ jobs:
           find stage -type f | sort
 
       - name: Archive (unix)
+        working-directory: source
         if: runner.os != 'Windows'
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           mkdir -p dist
-          tar czf "dist/minigraf-c-v${{ inputs.version }}-${{ matrix.platform }}.tar.gz" -C stage .
+          tar czf "dist/minigraf-c-v${VERSION}-${{ matrix.platform }}.tar.gz" -C stage .
 
       - name: Archive (windows)
+        working-directory: source
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path stage\* -DestinationPath "dist\minigraf-c-v${{ inputs.version }}-${{ matrix.platform }}.zip"
+          Compress-Archive -Path stage\* -DestinationPath "dist\minigraf-c-v${env:VERSION}-${{ matrix.platform }}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-${{ matrix.platform }}
-          path: dist/*
+          name: dist-archive-${{ inputs.artifact-suffix || github.run_attempt }}-${{ matrix.os }}
+          path: source/dist/*
           if-no-files-found: error
+          retention-days: 90

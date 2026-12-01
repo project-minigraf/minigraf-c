@@ -14,7 +14,7 @@ crate-type = ["cdylib", "staticlib"]
 [dependencies]
 # Unreleased v3 core (format v8). At the v3.0.0 release this goes back to an exact
 # crates.io pin (minigraf = "=3.0.0"), which the release workflow updates.
-minigraf = { git = "https://github.com/project-minigraf/minigraf", rev = "b6245cc2c6f75d5493bd0d05673477414990c72f" }
+minigraf = { git = "https://github.com/project-minigraf/minigraf", rev = "38b10383d6c94c1ae39091ef34e75f68d3d8c76f" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

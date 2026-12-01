@@ -243,7 +243,7 @@ char *r = minigraf_execute(db,
 
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824, v3.0.0). This binding currently pins core commit `b6245cc2`.
+back (minigraf#824, v3.0.0). This binding currently pins core commit `38b10383`.
 
 ```c
 MiniGrafTx *tx = minigraf_begin_write(db, "{\"chunk_facts\": 10000}");
@@ -371,6 +371,49 @@ Regenerate the header after changing the public API:
 ```bash
 cbindgen --config cbindgen.toml --crate minigraf-c-shim --output include/minigraf.h
 ```
+
+## Releases and recovery
+
+After the branch move, the default branch's release workflow handles both lines:
+`v3.*` builds and fast-forwards `main`; `v2.*` builds and fast-forwards `v2.x`.
+The core dispatch carries the full tag in `client_payload.version`. Manual recovery
+uses the same default-branch workflow and `version` input. Unsupported versions,
+missing branches and production runs from another workflow branch fail closed.
+
+Preparation converts the core dependency to an exact crates.io version, preserving
+features, and verifies the locked build graph before building. The four platform
+archives are packaged and consumer-tested from that prepared commit. The 3.x
+source also requires the ETL/incoming-reference C smoke test with AddressSanitizer;
+both lines retain their own Rust tests, header check, quick start and consumer contract.
+The universal macOS archive checks both slices for presence and runs the consumer
+on the runner's native architecture.
+
+Prereleases such as `v3.0.0-alpha` are marked as prereleases. Select their tag on
+the [releases page](https://github.com/project-minigraf/minigraf-c/releases), since
+Latest refers to a stable release. A stable release below the highest released
+stable version is not marked Latest, including a retry of an older patch. A retry
+of the highest stable version remains Latest. Archive names retain the full
+version, for example
+`minigraf-c-v3.0.0-alpha-linux-x86_64.tar.gz`.
+
+Retry a failed release with the same version; never delete or move its tag. An
+existing tag identifies the original tested commit and immutable Actions evidence,
+requested with 90-day retention. Recovery authenticates that evidence, compares
+every existing asset byte-for-byte, uploads only missing original archives, and
+repairs prerelease/Latest metadata even when no upload is needed. Conflicting bytes,
+missing or expired evidence, legacy tags without evidence, and unexpected drafts
+stop recovery. Repository retention settings must preserve the evidence. Every
+successful retry still downloads and consumer-tests the exact published version;
+publication or recovery failures are reported with `release-broken`.
+
+For a no-publish rehearsal, manually dispatch `release.yml` with `rehearsal=true`.
+Before the move, use `source_alias=v3` for `version=v3.0.0-alpha` and supply the exact
+40-character core `candidate` SHA; use `source_alias=main` with `version=v2.0.12`
+and no candidate for the registry path. The summary distinguishes the candidate's
+actual crate version from the archive version and records workflow/source/prepared
+commits, routing, dependency features, archive digests and consumer results.
+Prepared commits travel in a Git bundle in both modes: rehearsal changes no public
+branch, tag, release, asset, registry or issue, and pushes no temporary refs.
 
 ## License
 
