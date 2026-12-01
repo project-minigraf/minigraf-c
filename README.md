@@ -390,8 +390,10 @@ on the runner's native architecture.
 
 Prereleases such as `v3.0.0-alpha` are marked as prereleases. Select their tag on
 the [releases page](https://github.com/project-minigraf/minigraf-c/releases), since
-Latest refers to a stable release. A 2.x stable release is not marked Latest after
-a 3.x stable release exists. Archive names retain the full version, for example
+Latest refers to a stable release. A stable release below the highest released
+stable version is not marked Latest, including a retry of an older patch. A retry
+of the highest stable version remains Latest. Archive names retain the full
+version, for example
 `minigraf-c-v3.0.0-alpha-linux-x86_64.tar.gz`.
 
 Retry a failed release with the same version; never delete or move its tag. An

@@ -512,6 +512,25 @@ class GitHubPublication(unittest.TestCase):
                 pipeline.publish_release(plan, Path(tmp))
         self.assertEqual((self.writes, self.uploads), ([], []))
 
+    def test_same_major_retry_repairs_classification_without_moving_latest_back(self):
+        for tag, expected in [('v2.0.13', 'false'), ('v2.0.14', 'true')]:
+            with self.subTest(tag=tag):
+                history = [dict(tag_name='v2.0.14', draft=False, prerelease=False)]
+                plan, http, run, responses, _ = self.fixture(tag=tag, published=b'archive', history=history)
+                responses['/repos/owner/repo/releases/tags/' + tag]['prerelease'] = True
+                latest = 'v2.0.14'
+                def response(request, **kwargs):
+                    nonlocal latest
+                    if request.get_method() == 'PATCH' and json.loads(request.data)['make_latest'] == 'true':
+                        latest = tag
+                    return http(request, **kwargs)
+                with tempfile.TemporaryDirectory() as tmp, patch('urllib.request.urlopen', side_effect=response), patch('subprocess.run', side_effect=run):
+                    self.assertEqual(pipeline.publish_release(plan, Path(tmp)), [])
+                self.assertEqual(self.writes, [('PATCH', '/repos/owner/repo/releases/17',
+                                              {'prerelease': False, 'make_latest': expected})])
+                self.assertEqual(latest, 'v2.0.14')
+                self.assertEqual(self.uploads, [])
+
     def test_new_release_and_lower_major_repair_use_current_history(self):
         for tag, existing, history, expected in [
             ('v3.0.0-alpha', False, [], {'prerelease': True, 'make_latest': 'false'}),
