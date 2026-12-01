@@ -579,3 +579,77 @@ class ConsumerContract(unittest.TestCase):
         self.assertEqual(pipeline.archive_names('0.0.0-ci'), {
             'minigraf-c-v0.0.0-ci-linux-x86_64.tar.gz', 'minigraf-c-v0.0.0-ci-linux-aarch64.tar.gz',
             'minigraf-c-v0.0.0-ci-macos-universal2.tar.gz', 'minigraf-c-v0.0.0-ci-windows-x86_64.zip'})
+
+
+class CrossPlatformExecution(unittest.TestCase):
+    def test_windows_commands_use_the_path_selected_executable(self):
+        import sys
+        for tool in ['python', 'python3', 'bash', 'npm', 'npx', 'cargo', 'rustc', 'git', 'gh', 'maturin']:
+            resolved = 'C:/selected tools/' + tool + ('.cmd' if tool in {'npm', 'npx'} else '.exe')
+            def spawn(args, **kwargs):
+                if args[0] != resolved:
+                    raise FileNotFoundError('Windows selected an application-directory or System32 executable')
+                return subprocess.CompletedProcess(args, 0, 'selected PATH tool\n')
+            with self.subTest(tool=tool), patch.object(sys, 'platform', 'win32'), \
+                    patch('shutil.which', return_value=resolved), patch('subprocess.run', side_effect=spawn):
+                self.assertEqual(pipeline.command([tool, '--version'], capture=True), 'selected PATH tool')
+
+    def test_missing_windows_tool_fails_before_spawning(self):
+        import sys
+        with patch.object(sys, 'platform', 'win32'), patch('shutil.which', return_value=None), \
+                patch('subprocess.run', side_effect=AssertionError('must not spawn')):
+            with self.assertRaisesRegex(pipeline.ReleaseError, 'missing-tool'):
+                pipeline.command(['missing-tool'])
+
+    def test_materialize_accepts_git_crlf_but_rejects_content_changes(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, prepared = root / 'source', root / 'prepared'
+            source.mkdir()
+            prepared.mkdir()
+            text = b'version = 4\n[[package]]\nname = "minigraf"\n'
+            plan = dict(prepared_sha='c' * 40, lock_digest=hashlib.sha256(text).hexdigest())
+            (prepared / 'plan.json').write_text(json.dumps(plan))
+            def spawn(args, **kwargs):
+                return subprocess.CompletedProcess(args, 0, 'c' * 40)
+            with patch('subprocess.run', side_effect=spawn):
+                (source / 'Cargo.lock').write_bytes(text.replace(b'\n', b'\r\n'))
+                pipeline.materialize(source, prepared)
+                for changed in [text.replace(b'minigraf', b'other'), text + b'\n', text.replace(b'\n', b'\r')]:
+                    (source / 'Cargo.lock').write_bytes(changed)
+                    with self.assertRaisesRegex(pipeline.ReleaseError, 'Cargo.lock'):
+                        pipeline.materialize(source, prepared)
+
+
+class CargoArguments(unittest.TestCase):
+    def test_test_separator_reaches_cargo_unchanged(self):
+        import sys
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            (source / 'Cargo.lock').write_bytes(b'lock\n')
+            with patch.object(sys, 'argv', ['c_release.py', '--source', str(source), 'build', '--cargo-args', 'test', '--', '--nocapture']), \
+                    patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, '')) as spawn:
+                pipeline.main()
+            self.assertEqual(spawn.call_args.args[0], ['cargo', 'test', '--locked', '--', '--nocapture'])
+
+
+class CheckoutEol(unittest.TestCase):
+    def test_workflow_checkout_ignores_runner_git_eol_settings(self):
+        import os
+        repo = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'gitconfig'
+            config.write_text('[core]\n    autocrlf = true\n    eol = crlf\n')
+            for name in ['ci', 'package', 'release', 'verify-published']:
+                text = (repo / f'.github/workflows/{name}.yml').read_text()
+                match = re.search(r'^env:\n((?:  .*\n|\n)*)', text, re.MULTILINE)
+                settings = dict(line.strip().split(': ', 1) for line in match[1].splitlines()
+                                if line.strip().startswith('GIT_CONFIG_')) if match else {}
+                env = dict(os.environ, GIT_CONFIG_GLOBAL=str(config), GIT_CONFIG_NOSYSTEM='1',
+                           **{key: value.strip("'\"") for key, value in settings.items()})
+                for file in ['Cargo.lock', 'README.md', 'consumer-test/run.sh']:
+                    with self.subTest(workflow=name, file=file):
+                        blob = subprocess.check_output(['git', 'cat-file', 'blob', 'HEAD:' + file], cwd=repo)
+                        checkout = subprocess.check_output(['git', 'cat-file', '--filters', 'HEAD:' + file], cwd=repo, env=env)
+                        self.assertEqual(checkout, blob)
