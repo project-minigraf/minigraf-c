@@ -13,29 +13,47 @@ permissions:
   contents: write
 
 jobs:
+  guard:
+    name: Validate release entry point
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.guard.outputs.tag }}
+      semver: ${{ steps.guard.outputs.semver }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/pre_move_guard.py
+
   prepare:
+    needs: guard
     name: Pin version, commit, tag
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.ver.outputs.tag }}
-      semver: ${{ steps.ver.outputs.semver }}
+      tag: ${{ needs.guard.outputs.tag }}
+      semver: ${{ needs.guard.outputs.semver }}
       sha: ${{ steps.commit.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           token: ${{ secrets.MINIGRAF_RELEASE_TOKEN }}
 
-      - id: ver
-        run: |
-          V="${{ github.event.client_payload.version || github.event.inputs.version }}"
-          echo "tag=$V" >> "$GITHUB_OUTPUT"
-          echo "semver=${V#v}" >> "$GITHUB_OUTPUT"
-
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Wait for minigraf ${{ steps.ver.outputs.semver }} on crates.io
+      - name: Wait for minigraf ${{ needs.guard.outputs.semver }} on crates.io
+        env:
+          RELEASE_SEMVER: ${{ needs.guard.outputs.semver }}
         run: |
-          SEMVER="${{ steps.ver.outputs.semver }}"
+          SEMVER="${RELEASE_SEMVER}"
           echo "Waiting for minigraf@$SEMVER on crates.io..."
           for i in $(seq 1 20); do
             STATUS=$(curl -s "https://crates.io/api/v1/crates/minigraf/$SEMVER" \
@@ -51,26 +69,30 @@ jobs:
           echo "ERROR: minigraf@$SEMVER not found on crates.io after 5 minutes" >&2
           exit 1
       - name: Pin minigraf version in Cargo.toml
+        env:
+          RELEASE_SEMVER: ${{ needs.guard.outputs.semver }}
         run: |
-          sed -i 's/^minigraf = "[^"]*"/minigraf = "=${{ steps.ver.outputs.semver }}"/' Cargo.toml
-          sed -i 's/\(minigraf = {[^}]*version = \"\)[^\"]*/\1=${{ steps.ver.outputs.semver }}/' Cargo.toml
-          cargo update --precise "${{ steps.ver.outputs.semver }}" minigraf
+          sed -i 's/^minigraf = "[^"]*"/minigraf = "='"${RELEASE_SEMVER}"'"/' Cargo.toml
+          sed -i 's/\(minigraf = {[^}]*version = \"\)[^\"]*/\1='"${RELEASE_SEMVER}"'/' Cargo.toml
+          cargo update --precise "${RELEASE_SEMVER}" minigraf
 
       # Push the pin commit to a throwaway branch only. The tag and main are
       # updated by the tag job, after the test job has passed on this commit.
       - name: Commit and push release branch
         id: commit
+        env:
+          RELEASE_TAG: ${{ needs.guard.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add Cargo.toml Cargo.lock
           if ! git diff --cached --quiet; then
-            git commit -m "chore: release ${{ steps.ver.outputs.tag }}"
+            git commit -m "chore: release ${RELEASE_TAG}"
           else
             echo "Cargo.toml already pinned, skipping commit"
           fi
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          git push --force origin "HEAD:refs/heads/release/${{ steps.ver.outputs.tag }}"
+          git push --force origin "HEAD:refs/heads/release/${RELEASE_TAG}"
 
   # Run this binding's test suite against the exact pinned core version before
   # anything becomes visible: no tag, no main update, no publish until it passes.
@@ -124,13 +146,14 @@ jobs:
     steps:
       - name: Create GitHub Release
         env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view "${{ needs.prepare.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-          gh release create "${{ needs.prepare.outputs.tag }}" \
+          gh release view "${RELEASE_TAG}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+          gh release create "${RELEASE_TAG}" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "minigraf-c ${{ needs.prepare.outputs.tag }}" \
-            --notes "C bindings for minigraf ${{ needs.prepare.outputs.tag }}. Download the library for your platform below."
+            --title "minigraf-c ${RELEASE_TAG}" \
+            --notes "C bindings for minigraf ${RELEASE_TAG}. Download the library for your platform below."
 
   publish:
     name: Upload the tested archives to the release
