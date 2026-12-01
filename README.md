@@ -243,7 +243,7 @@ char *r = minigraf_execute(db,
 
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824, v3.0.0). This binding currently pins core commit `b6245cc2`.
+back (minigraf#824, v3.0.0). This binding currently pins core commit `38b10383`.
 
 ```c
 MiniGrafTx *tx = minigraf_begin_write(db, "{\"chunk_facts\": 10000}");
