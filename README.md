@@ -41,7 +41,7 @@ Compile, from the unpacked archive:
 - Linux and macOS: `cc -o example example.c -Iinclude -L. -lminigraf -Wl,-rpath,.`
 - Windows (MSVC): `cl /Iinclude example.c minigraf.dll.lib`, with `minigraf.dll` next to `example.exe`
 
-## Memory contract
+## What to free and when
 
 - Strings returned by `minigraf_execute`, `minigraf_cursor_vars`,
   `minigraf_cursor_next_batch` and `minigraf_fact_log_next_batch`, and messages stored
@@ -70,7 +70,7 @@ Compile, from the unpacked archive:
 | `minigraf_string_free(s)` | Free a string returned by `execute` |
 | `minigraf_checkpoint(db)` | Flush WAL to disk; returns 0 on success |
 | `minigraf_last_error(db)` | Return last error message (valid until next call) |
-| `minigraf_close(db)` | Close the database and release its dependents; their handles must still be freed |
+| `minigraf_close(db)` | Close the database and release its dependent objects. You still need to free each of their handles. |
 | `minigraf_open_with_options(path, options_json, &err)` | Open with options (`read_only`, `page_cache_size`, `allow_unlocked`, `wal_checkpoint_threshold`, `max_derived_facts`, `max_results`, `synchronous`: `"full"`/`"normal"`, `query_memory_limit`: bytes one query may hold, else `QRY-012`, default no limit, `allow_overrides`, `transaction_chunk_facts`, `max_iterations`: see below); NULL options = defaults; on error returns NULL and stores the message in `err` |
 | `minigraf_overridable_defaults()` | The override list used when `allow_overrides` is absent, as a JSON array; free it with `minigraf_string_free` |
 | `minigraf_current_tx_count(db, &out)` | The transaction counter `:as-of N` compares against |
@@ -128,10 +128,11 @@ Query text may override some settings with keywords such as `:max-derived-facts 
 `"allow_overrides"` lists the keywords it may use, by name: `"max_derived_facts"`,
 `"max_results"`, `"query_memory_limit"`, `"max_iterations"`. A missing key keeps the
 defaults, which `minigraf_overridable_defaults()` returns as read from the core library
-(today `["max_derived_facts","max_results","max_iterations"]`). A list replaces the
-defaults, it does not add to them, and `[]` refuses every keyword: a query that uses one
-fails with `API-025` in `minigraf_execute`, `minigraf_query` and `minigraf_prepare`. An
-unknown name, like a bad `"synchronous"` value, fails the open with `API-017`.
+(today `["max_derived_facts","max_results","max_iterations"]`). The list replaces the defaults. Use
+`[]` to disallow query-text overrides. A query that includes one fails with `API-025`
+in `minigraf_execute`, `minigraf_query`, and `minigraf_prepare`. An unknown option name
+in the list or an invalid `"synchronous"` value causes open to return NULL and
+store an `API-017` message in `err`.
 
 `"max_iterations"` is the most rounds each stratum of a rule query may run (default
 1,000,000; more fail with `INT-020`). `"transaction_chunk_facts"` is how many facts one
@@ -146,8 +147,8 @@ MiniGrafDb *db = minigraf_open_with_options("app.graph",
 
 `minigraf_prepared_with_max_derived_facts(pq, n)`, `minigraf_prepared_with_query_memory_limit(pq, bytes)`
 and `minigraf_prepared_with_max_iterations(pq, n)` each return a new prepared query with that
-limit; `pq` is unchanged. They are application code, so `"allow_overrides"` does not apply
-to them, and an allowed keyword in the query text still overrides them. `SIZE_MAX` means no
+limit; `pq` is unchanged. The `"allow_overrides"` setting does not restrict these
+setters. If the query text includes a permitted override, it takes precedence. `SIZE_MAX` means no
 limit. Free the new query with `minigraf_prepared_free`, before or after `pq`; after
 `minigraf_close` of its database it fails with `API-018`, as every prepared query does.
 
@@ -166,7 +167,8 @@ Specified in minigraf's
 [`docs/superpowers/specs/2026-10-24-udf-uniffi-design.md`](https://github.com/project-minigraf/minigraf/blob/v3/docs/superpowers/specs/2026-10-24-udf-uniffi-design.md)
 §6.2. As with SQLite's `sqlite3_create_function`, a function is a function pointer, a
 `void *user_data` and an optional destructor, and a callback sets its result or error
-through a `MiniGrafUdfContext`, so no string ownership crosses the boundary.
+through a `MiniGrafUdfContext`. Neither side frees a string the
+other allocated.
 
 ```c
 /* adult?: 1 true, 0 false, -1 failed. */
@@ -209,9 +211,9 @@ char *r = minigraf_execute(db,
   (failed). An aggregate is used as `(name ?v)` in `:find` or with `:over`: `init` makes one
   accumulator per group or window partition, `step` adds a value (0 ok, -1 failed) and
   `finish(ctx, acc, count)` sets the aggregate with `minigraf_udf_result` (0 ok, -1 failed),
-  where `count` is the number of values stepped. An aggregate steps a group's non-`nil`
-  values and gets `nil` with none; a window steps every value and calls `finish` once per
-  set of peer rows.
+  where `count` is the number of values passed to `step`. A grouped aggregate skips
+  `nil` inputs and yields `nil` if no inputs remain. A window passes every value to
+  `step` and calls `finish` once per set of peer rows.
 - **Values** cross as typed JSON, the fact records' `{"type": "integer", "value": 30}` form
   (sets as `{"type": "set", "value": [...]}`). `value_json` is valid during the call only.
 - **Failures.** A failing call stops the query with `QRY-014`, whose message is the one given
