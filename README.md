@@ -41,7 +41,7 @@ Compile, from the unpacked archive:
 - Linux and macOS: `cc -o example example.c -Iinclude -L. -lminigraf -Wl,-rpath,.`
 - Windows (MSVC): `cl /Iinclude example.c minigraf.dll.lib`, with `minigraf.dll` next to `example.exe`
 
-## Memory contract
+## What to free and when
 
 - Strings returned by `minigraf_execute` must be freed with `minigraf_string_free`.
 - Databases must be closed with `minigraf_close`.
