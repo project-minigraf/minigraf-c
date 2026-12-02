@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Consumer test: unpacks the release archive for this platform into an empty
-# directory, compiles the README quick start and the consumer contract against
-# it the way a user would, and runs them.
+# directory, compiles the README quick start and C API tests against that
+# archive, then runs them.
 #
 #   run.sh local <dist-dir> <version>   from built archives (dist-* artifacts)
 #   run.sh registry <version>           from the GitHub Release v<version>
