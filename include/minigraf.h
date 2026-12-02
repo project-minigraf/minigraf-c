@@ -69,8 +69,8 @@ typedef int (*minigraf_acc_step_fn)(struct MiniGrafUdfContext *ctx,
                                     void *acc,
                                     const char *value_json);
 
-// The aggregate of the `count` values stepped so far: 0 ok after
-// `minigraf_udf_result`, -1 failed.
+// Set the result for the `count` values passed to `step` so far. Return 0
+// after `minigraf_udf_result` succeeds, or -1 on failure.
 typedef int (*minigraf_acc_finish_fn)(struct MiniGrafUdfContext *ctx, void *acc, int64_t count);
 
 // Open a file-backed Minigraf database. Returns NULL on error.
@@ -186,8 +186,8 @@ const char *minigraf_prepared_last_error(struct MiniGrafPrepared *prepared);
 
 // A new prepared query that may derive at most `n` facts; `prepared` is
 // unchanged. An allowed `:max-derived-facts` or `:max-results` in the query
-// still overrides it. `SIZE_MAX` means no limit. Not gated by
-// `allow_overrides`. Returns NULL on error (call
+// still overrides it. `SIZE_MAX` means no limit.
+// `allow_overrides` does not restrict this setter. Returns NULL on error (call
 // `minigraf_prepared_last_error` on `prepared`): API-018 after
 // `minigraf_close` of its database. The new query is freed with
 // `minigraf_prepared_free`, independently of `prepared`, and closed with its
@@ -307,9 +307,9 @@ int minigraf_register_predicate(struct MiniGrafDb *db,
 // `init` makes one accumulator per group or window partition, `step` adds a
 // value to it and `finish` sets the aggregate with `minigraf_udf_result`;
 // `acc_free(acc)`, if not NULL, frees it when the query drops it (after
-// `finish`, on an error, or at an early `minigraf_cursor_free`). An
-// aggregate steps a group's non-nil values and gets `nil` with none; a window
-// steps every value and calls `finish` once per set of peer rows.
+// `finish`, on an error, or at an early `minigraf_cursor_free`). A grouped
+// aggregate skips `nil` inputs and yields `nil` if none remain. A window passes
+// every value to `step` and calls `finish` once per set of peer rows.
 //
 // Returns 0 on success, -1 on error, as `minigraf_register_predicate`, whose
 // rules for `user_data`, `destroy`, failing calls and threading apply.
@@ -410,7 +410,8 @@ enum MiniGrafIncomingRefBudget minigraf_incoming_refs_budget(const struct MiniGr
 // Fact versions examined, never above max_records. Returns 0 for NULL.
 size_t minigraf_incoming_refs_records_examined(const struct MiniGrafIncomingRefs *result);
 
-// Number of links. Returns 0 for exhausted, complete-empty or NULL; use the
+// Number of links. Returns 0 if a limit was reached, the lookup succeeded
+// with no matches, or the result is NULL. Use the
 // outcome accessor to distinguish these cases. Result order is unspecified.
 size_t minigraf_incoming_refs_link_count(const struct MiniGrafIncomingRefs *result);
 

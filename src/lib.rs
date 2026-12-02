@@ -88,9 +88,9 @@ fn to_c_json<T: Serialize>(value: &T) -> *mut c_char {
 pub struct MiniGrafDb {
     db: Mutex<minigraf::Minigraf>,
     last_error: Mutex<Option<CString>>,
-    /// Every prepared query made from this handle, emptied when it is closed
-    /// so that none keeps the file open. Shared with the prepared queries,
-    /// which list the queries their setters derive in it.
+    /// Closing the database clears this registry so prepared queries cannot
+    /// keep the file open. Prepared-query setters also register the queries
+    /// they create here.
     prepared: Arc<Registry<minigraf::PreparedQuery>>,
     cursors: Arc<Registry<minigraf::Cursor>>,
     fact_logs: Arc<Registry<minigraf::FactLog>>,
@@ -99,7 +99,7 @@ pub struct MiniGrafDb {
     transactions: Arc<TxRegistry>,
 }
 
-/// Dependents of one handle, by weak reference; `None` once closed.
+/// Weak references to this handle's dependent objects; `None` after close.
 /// cbindgen:ignore
 type Registry<T> = Mutex<Option<Vec<Weak<Slot<T>>>>>;
 
@@ -143,7 +143,7 @@ fn release<T>(registry: &Registry<T>) {
     }
 }
 
-/// List `value` in `registry`; `API-018` if the handle is closed.
+/// Add a weak reference to the slot holding `value`. Return `API-018` if closed.
 fn register<T>(registry: &Registry<T>, value: T) -> Result<Arc<Slot<T>>, MinigrafError> {
     let mut guard = registry
         .lock()
@@ -744,8 +744,8 @@ pub extern "C" fn minigraf_prepared_last_error(prepared: *mut MiniGrafPrepared) 
 
 /// A new prepared query that may derive at most `n` facts; `prepared` is
 /// unchanged. An allowed `:max-derived-facts` or `:max-results` in the query
-/// still overrides it. `SIZE_MAX` means no limit. Not gated by
-/// `allow_overrides`. Returns NULL on error (call
+/// still overrides it. `SIZE_MAX` means no limit.
+/// `allow_overrides` does not restrict this setter. Returns NULL on error (call
 /// `minigraf_prepared_last_error` on `prepared`): API-018 after
 /// `minigraf_close` of its database. The new query is freed with
 /// `minigraf_prepared_free`, independently of `prepared`, and closed with its
@@ -1484,8 +1484,8 @@ pub type minigraf_acc_step_fn = Option<
     ) -> c_int,
 >;
 
-/// The aggregate of the `count` values stepped so far: 0 ok after
-/// `minigraf_udf_result`, -1 failed.
+/// Set the result for the `count` values passed to `step` so far. Return 0
+/// after `minigraf_udf_result` succeeds, or -1 on failure.
 #[allow(non_camel_case_types)]
 pub type minigraf_acc_finish_fn = Option<
     unsafe extern "C" fn(ctx: *mut MiniGrafUdfContext, acc: *mut c_void, count: i64) -> c_int,
@@ -1654,9 +1654,9 @@ impl Drop for Accumulator {
 /// `init` makes one accumulator per group or window partition, `step` adds a
 /// value to it and `finish` sets the aggregate with `minigraf_udf_result`;
 /// `acc_free(acc)`, if not NULL, frees it when the query drops it (after
-/// `finish`, on an error, or at an early `minigraf_cursor_free`). An
-/// aggregate steps a group's non-nil values and gets `nil` with none; a window
-/// steps every value and calls `finish` once per set of peer rows.
+/// `finish`, on an error, or at an early `minigraf_cursor_free`). A grouped
+/// aggregate skips `nil` inputs and yields `nil` if none remain. A window passes
+/// every value to `step` and calls `finish` once per set of peer rows.
 ///
 /// Returns 0 on success, -1 on error, as `minigraf_register_predicate`, whose
 /// rules for `user_data`, `destroy`, failing calls and threading apply.
@@ -2186,7 +2186,8 @@ pub extern "C" fn minigraf_incoming_refs_records_examined(
     unsafe { result.as_ref() }.map_or(0, |r| r.records_examined)
 }
 
-/// Number of links. Returns 0 for exhausted, complete-empty or NULL; use the
+/// Number of links. Returns 0 if a limit was reached, the lookup succeeded
+/// with no matches, or the result is NULL. Use the
 /// outcome accessor to distinguish these cases. Result order is unspecified.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_incoming_refs_link_count(result: *const MiniGrafIncomingRefs) -> usize {
@@ -3599,7 +3600,7 @@ mod tests {
 
     #[test]
     fn setters_derive_new_queries() {
-        // The setters are not gated: every override keyword is refused here.
+        // The setters work even when all query-text overrides are disabled.
         let db = reach_db("setters", r#"{"allow_overrides": []}"#).unwrap();
         type Setter = extern "C" fn(*mut MiniGrafPrepared, usize) -> *mut MiniGrafPrepared;
         let cases: [(&str, Setter, usize, &str); 3] = [
