@@ -18,14 +18,15 @@ IDs use `binding/c/` and the six suffixes
 `set_roundtrip/2`, `predicate/1k`, `aggregate/1k`.
 
 Fixtures contain 1,000 deterministic integer facts and one two-element set.
-Setup, prepare, registration and correctness checks are outside measurement;
-foreign result decoding and cursor close are included. Set binding containers
-are created per call. Callbacks are implemented in this host language.
+Timing excludes setup, query preparation, function registration, and result
+checks. It includes decoding C results and closing cursors. Each call builds its
+own set input. The callbacks are written in C.
 
-Routing, build provenance, dedicated Bencher testbeds, provisional 5–15 minute
-allowance plus setup per job, and manual coverage dispositions are documented
-in [the core binding benchmark guide](https://github.com/project-minigraf/minigraf/blob/v3/docs/BINDING_BENCHMARKS.md).
-The core `bindings` matrix builds this shim against the measured core SHA
-using a temporary Cargo patch; this repository's production dependency pin is
-unchanged. Land this PR before the core workflow PRs. Phase B performs the
-serial workflow dispatch and upload/history validation.
+The [core binding benchmark guide](https://github.com/project-minigraf/minigraf/blob/main/docs/BINDING_BENCHMARKS.md)
+lists runner assignments, how builds verify the core commit, Bencher testbeds,
+and checks that still run by hand. The provisional allowance is 5–15 minutes per job, plus setup.
+The core `bindings` matrix uses a temporary Cargo patch to build against the
+core commit it measures without changing this repository's dependency.
+In the original rollout, this binding PR had to merge before the core workflow
+PRs. Phase B called for dispatching the core jobs one at a time, then checking
+the uploaded results and benchmark history.

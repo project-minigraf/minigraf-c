@@ -1,12 +1,15 @@
 # minigraf-c
 
-C bindings for [Minigraf](https://github.com/project-minigraf/minigraf) — zero-config,
-single-file, embedded bi-temporal graph database.
+C bindings for [Minigraf](https://github.com/project-minigraf/minigraf), a
+single-file graph database with bi-temporal queries and no separate server.
 
 ## Installation
 
-Download the pre-built library for your platform from the
-[latest release](https://github.com/project-minigraf/minigraf-c/releases/latest):
+This branch documents the 3.x API. For the latest stable 2.x release, follow
+the [2.x guide](https://github.com/project-minigraf/minigraf-c/blob/v2.x/README.md).
+To install a 3.x prerelease, choose its exact tag on the
+[releases page](https://github.com/project-minigraf/minigraf-c/releases) once
+it is published, then download the archive for your platform:
 
 | Platform | Archive |
 |---|---|
@@ -274,17 +277,19 @@ minigraf_tx_free(tx); /* rolls back if it is still open */
   `minigraf_tx_rollback` does nothing and returns 0.
 - `minigraf_tx_free(tx)` rolls back an open transaction and frees it; NULL is a no-op.
   Commit is always explicit.
-- `minigraf_close(db)` rolls back an open transaction and finishes it (API-018
-  afterwards). Its `MiniGrafTx*` must still be freed, which is safe after the close.
+- `minigraf_close(db)` rolls back any open transaction. Later calls on
+  the ended transaction behave as described above for commit and rollback.
+  The transaction's `MiniGrafTx*` still needs to be freed. That is safe after
+  closing the database.
   Close from a user function in a running statement of that transaction does nothing
   and sets `INT-001` in `minigraf_last_error(db)`; close the database after the statement
   returns. This also applies when the statement runs on a different thread from begin.
-- A transaction handle may be used from several threads; each call runs whole.
+- Several threads may use the transaction handle, but its calls run one at a time.
 - An open transaction holds the database's write lock until it finishes, so end every
   transaction explicitly or through `minigraf_tx_free`. On the thread that began it, database
   calls (`minigraf_execute`, `minigraf_query`, `minigraf_prepare`, `minigraf_fact_log`, `minigraf_checkpoint`, another `minigraf_begin_write`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`minigraf_tx_execute`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit`, `minigraf_tx_rollback`) gets INT-001 too. On
-  other threads, writes and begins wait until it ends; queries read the committed
-  state. Use a transaction on the thread that began it: a thread that uses one it did
+  other threads, writes and attempts to begin a transaction wait until this one
+  ends. Queries can still read committed data. Use a transaction on the thread that began it: a thread that uses one it did
   not begin and then writes through the database waits on that transaction.
 - Rules registered inside a transaction stay registered after a rollback.
 
@@ -295,25 +300,25 @@ MiniGrafIncomingRefs *minigraf_tx_incoming_refs(
     MiniGrafTx *tx, const char *target, int64_t max_links, int64_t max_records);
 ```
 
-This typed lookup (core `353bd58b`, minigraf#925) sees the transaction's current
-write view, including earlier staged assertions and retractions. It counts only
+This typed lookup (core `353bd58b`, minigraf#925) reads committed data plus
+this transaction's earlier staged assertions and retractions. It counts only
 stored scalar Ref values: Keywords (even with the same spelling), UUID-looking
 Strings, refs inside Sets and derived facts are excluded. Valid time is ignored,
 including future and expired assertions. Source UUIDs are canonical lowercase;
 link order is unspecified.
 
 Both budgets are required and accept **0 through min(INT64_MAX, SIZE_MAX)**:
-2^63-1 on 64-bit targets, **2^32-1 on 32-bit targets**. Zero is a real limit;
-there is no unlimited sentinel. The largest accepted value does not reserve
+2^63-1 on 64-bit targets, **2^32-1 on 32-bit targets**. Zero means zero. No accepted value disables either limit. The largest accepted value does not reserve
 memory proportional to the budget. `max_links` caps distinct `(source, attribute)`
 pairs. `max_records` caps fact versions examined across storage layers, including
 superseded versions, retractions and lookahead. The records count never exceeds
-that cap. An unknown target completes empty even with `(0, 0)`; a target with
-only dead history may exhaust the records budget at zero.
+that cap. An unknown target returns a successful empty result even with `(0, 0)`. A
+target with only historical records, such as retracted references, can still
+hit a zero records limit.
 
-Run discovery before staging deletes. **Require complete before deleting; retry
-or abandon on exhausted.** Exhaustion exposes no partial links and **does not undo
-earlier staged writes**. Complete, exhausted and invalid-argument calls leave the
+Look up incoming references before staging any deletes. **Delete only if the
+lookup completes.** If it hits a limit, retry with higher limits or stop. A
+limit result contains no partial list and leaves earlier writes staged. Complete, exhausted and invalid-argument calls leave the
 transaction usable. Lookup stages nothing, allocates no transaction number and
 writes no WAL entry.
 
@@ -352,15 +357,14 @@ Exhausted results have zero links and NULL strings. An out-of-range index return
 NULL. A complete result with zero links is success, distinct from a NULL result.
 
 Failures return NULL and set `minigraf_tx_last_error(tx)`; a later successful call
-clears it. A NULL transaction returns NULL without storing an error. Precedence:
-reentry from a user function of this transaction is `INT-001` before locking or
-validation, then a finished transaction (also after `minigraf_close`) is `API-018`,
-then invalid arguments are `API-017`. Invalid arguments include NULL, invalid
+clears it. A NULL transaction returns NULL without storing an error. Errors are checked in this order: a user function calling its own transaction
+gets `INT-001` before locking or validation; a transaction that has ended
+(including after `minigraf_close`) gets `API-018`; invalid arguments get `API-017`. Invalid arguments include NULL, invalid
 UTF-8 or non-UUID targets, negative or unrepresentable budgets. An attribute with
 an interior NUL gives `[INT-000] incoming-reference attribute contains NUL`, never
-a truncated string. Unknown future core outcomes/budgets and caught panics give
-`INT-000`; storage and lock failures stay errors. Calls on the same transaction
-serialize across threads.
+a truncated string. An unrecognized core result or budget, or a caught panic, gives `INT-000`.
+Storage and lock failures are errors, not empty results. Calls on the same
+transaction run one at a time across threads.
 
 ## Building from source
 
@@ -376,46 +380,50 @@ cbindgen --config cbindgen.toml --crate minigraf-c-shim --output include/minigra
 
 ## Releases and recovery
 
-After the branch move, the default branch's release workflow handles both lines:
-`v3.*` builds and fast-forwards `main`; `v2.*` builds and fast-forwards `v2.x`.
-The core dispatch carries the full tag in `client_payload.version`. Manual recovery
-uses the same default-branch workflow and `version` input. Unsupported versions,
-missing branches and production runs from another workflow branch fail closed.
+Use the default-branch workflow for releases and retries. For `v3.*` it builds
+and fast-forwards `main`; for `v2.*` it builds and fast-forwards `v2.x`. The
+core dispatch supplies the full tag in `client_payload.version`. For a manual
+retry, pass it as `version`. The workflow stops if the tag is unsupported,
+the source branch is missing, or production is started from a different workflow branch.
 
 Preparation converts the core dependency to an exact crates.io version, preserving
-features, and verifies the locked build graph before building. The four platform
-archives are packaged and consumer-tested from that prepared commit. The 3.x
+features, and checks the locked dependencies and enabled features before building. The
+workflow builds all four archives from the same prepared commit and tests
+each with a C program. The 3.x
 source also requires the ETL/incoming-reference C smoke test with AddressSanitizer;
-both lines retain their own Rust tests, header check, quick start and consumer contract.
-The universal macOS archive checks both slices for presence and runs the consumer
-on the runner's native architecture.
+both lines run their own Rust tests, header check, quick start, and C API tests.
+The macOS build checks the universal archive contains both architectures, then
+runs the tests on the runner's architecture.
 
-Prereleases such as `v3.0.0-alpha` are marked as prereleases. Select their tag on
-the [releases page](https://github.com/project-minigraf/minigraf-c/releases), since
-Latest refers to a stable release. A stable release below the highest released
-stable version is not marked Latest, including a retry of an older patch. A retry
-of the highest stable version remains Latest. Archive names retain the full
+The workflow marks versions such as `v3.0.0-alpha` as prereleases. Find them by tag on the
+[releases page](https://github.com/project-minigraf/minigraf-c/releases). Latest
+points to the highest stable release, even when retrying an older patch. Archive names retain the full
 version, for example
 `minigraf-c-v3.0.0-alpha-linux-x86_64.tar.gz`.
 
 Retry a failed release with the same version; never delete or move its tag. An
-existing tag identifies the original tested commit and immutable Actions evidence,
-requested with 90-day retention. Recovery authenticates that evidence, compares
-every existing asset byte-for-byte, uploads only missing original archives, and
+existing tag identifies the original tested commit and immutable GitHub Actions
+artifacts and records. The workflow
+requests 90-day retention; repository settings must allow it. A retry authenticates
+those records and archives, compares existing assets byte for byte, uploads only
+missing original archives, and
 repairs prerelease/Latest metadata even when no upload is needed. Conflicting bytes,
-missing or expired evidence, legacy tags without evidence, and unexpected drafts
-stop recovery. Repository retention settings must preserve the evidence. Every
-successful retry still downloads and consumer-tests the exact published version;
-publication or recovery failures are reported with `release-broken`.
+missing or expired artifacts or records, legacy tags without those records, and unexpected drafts
+stop recovery. Every successful retry downloads and tests the exact published version with
+a C program. Publication or recovery failures are marked `release-broken`.
 
 For a no-publish rehearsal, manually dispatch `release.yml` with `rehearsal=true`.
-Before the move, use `source_alias=v3` for `version=v3.0.0-alpha` and supply the exact
-40-character core `candidate` SHA; use `source_alias=main` with `version=v2.0.12`
-and no candidate for the registry path. The summary distinguishes the candidate's
-actual crate version from the archive version and records workflow/source/prepared
-commits, routing, dependency features, archive digests and consumer results.
-Prepared commits travel in a Git bundle in both modes: rehearsal changes no public
-branch, tag, release, asset, registry or issue, and pushes no temporary refs.
+Run it from `main` and omit `source_alias`. For 3.x, use
+`version=v3.0.0-alpha` and set `candidate` to the exact 40-character core
+commit SHA. The workflow tests `main`. For 2.x, use `version=v2.0.12` (or the
+2.x version you want to test) with no candidate. The workflow tests `v2.x`
+against the published core dependency.
+
+The summary records which commits defined the workflow, were checked out, and
+were built. It also reports the source branch, core dependency version and
+features, archive version and hashes, and test results. Both modes carry the
+prepared commit in a Git bundle. Rehearsal does not change branches, tags,
+releases, assets, the registry, or issues, and pushes no temporary refs.
 
 ## License
 
