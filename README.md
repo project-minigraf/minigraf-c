@@ -272,7 +272,7 @@ minigraf_tx_free(tx); /* rolls back if it is still open */
   transaction open. There are no cursors or prepared queries inside a transaction.
 - `minigraf_tx_commit(tx)` (0 or -1) applies everything as one transaction; a commit
   that fails rolls back. `minigraf_tx_rollback(tx)` discards it. Either way it is
-  finished: `minigraf_tx_execute`, `minigraf_tx_incoming_refs` and `minigraf_tx_commit`
+  finished: `minigraf_tx_execute`, `minigraf_tx_execute_with`, `minigraf_tx_incoming_refs` and `minigraf_tx_commit`
   then fail with API-018, and
   `minigraf_tx_rollback` does nothing and returns 0.
 - `minigraf_tx_free(tx)` rolls back an open transaction and frees it; NULL is a no-op.
@@ -287,11 +287,77 @@ minigraf_tx_free(tx); /* rolls back if it is still open */
 - Several threads may use the transaction handle, but its calls run one at a time.
 - An open transaction holds the database's write lock until it finishes, so end every
   transaction explicitly or through `minigraf_tx_free`. On the thread that began it, database
-  calls (`minigraf_execute`, `minigraf_query`, `minigraf_prepare`, `minigraf_fact_log`, `minigraf_checkpoint`, another `minigraf_begin_write`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`minigraf_tx_execute`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit`, `minigraf_tx_rollback`) gets INT-001 too. On
+  calls (`minigraf_execute`, `minigraf_query`, `minigraf_prepare`, `minigraf_fact_log`, `minigraf_checkpoint`, another `minigraf_begin_write`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`minigraf_tx_execute`, `minigraf_tx_execute_with`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit`, `minigraf_tx_rollback`) gets INT-001 too. On
   other threads, writes and attempts to begin a transaction wait until this one
   ends. Queries can still read committed data. Use a transaction on the thread that began it: a thread that uses one it did
   not begin and then writes through the database waits on that transaction.
 - Rules registered inside a transaction stay registered after a rollback.
+
+### Bounded updates and typed execution
+
+```c
+char *minigraf_tx_execute_with(MiniGrafTx *tx, const char *datalog,
+                               const char *bindings_json);
+```
+
+Runs a query or bounded update with the same JSON bind forms as
+`minigraf_prepared_execute`: plain values or typed `{ "type", "value" }` objects.
+NULL bindings mean `{}`. Slot names omit `$`. Returns the same JSON as
+`minigraf_tx_execute` (`{"ok":true}` for an update); free it with
+`minigraf_string_free`. Failure returns NULL and sets `minigraf_tx_last_error`;
+a later success clears that error. A NULL transaction returns NULL.
+
+Literal updates use `minigraf_tx_execute`. Updates require an explicit write
+transaction; database-level execute/prepare reject them with API-028. Both
+`:max-work` and `:max-writes` are required, and zero is a real cap. Bind a template
+attribute as a Keyword and budget slots as integers. Nothing is staged on failure;
+earlier statements stay. Retry with larger budgets after QRY-016 or QRY-017.
+
+```c
+MiniGrafDb *db = minigraf_open("tasks.graph");
+MiniGrafTx *tx = minigraf_begin_write(db, "{\"chunk_facts\":4}");
+char *r = minigraf_tx_execute(tx,
+    "(transact [[:a :task/status :draft] [:b :task/status :draft] [:c :task/status :draft]])");
+minigraf_string_free(r);
+const char *update =
+    "(update [:where [?e :task/status :draft]"
+    " :retract [[?e $attr :draft]] :assert [[?e $attr $status]]"
+    " :max-work $work :max-writes $writes])";
+const char *bindings =
+    "{\"attr\":{\"type\":\"keyword\",\"value\":\":task/status\"},"
+    "\"status\":{\"type\":\"keyword\",\"value\":\":ready\"},\"work\":1000,\"writes\":6}";
+r = minigraf_tx_execute_with(tx, update, bindings);
+if (r) {
+    minigraf_string_free(r);
+    r = minigraf_tx_execute_with(tx,
+        "(query [:find ?s :where [?e :task/status $status] [?e :task/status ?s] [(keyword? ?s)]])",
+        bindings); /* results: [[":ready"],[":ready"],[":ready"]] */
+    minigraf_string_free(r);
+    minigraf_tx_commit(tx);
+} else {
+    fprintf(stderr, "%s\n", minigraf_tx_last_error(tx));
+    minigraf_tx_rollback(tx);
+}
+minigraf_tx_free(tx);
+minigraf_close(db);
+db = minigraf_open("tasks.graph"); /* committed statuses remain :ready */
+minigraf_close(db);
+```
+
+Errors retain core codes: PRS-126..129 (update syntax, missing budgets and template
+variables), PRS-115 (negative cap), QRY-016 (work exhausted), QRY-017 (write cap),
+QRY-018 (assert/retract conflict), QRY-019 (UDF in update, never invoked), QRY-020
+(invalid instantiated template), API-022..024 (missing, misplaced or wrong-kind
+bindings), API-025 (override denied), API-019 (invalid time window), and QRY-012
+(query memory limit). Other commands through this method give API-029; unfilled
+slots through `minigraf_tx_execute` give API-010. NULL Datalog, invalid UTF-8 and
+malformed bind JSON give API-017; existing bind conversion errors retain
+API-017/API-021. Reentry is INT-001, then finished/closed is API-018, before
+argument decoding. Queries through the method may call registered UDFs, which
+cannot call back into their own transaction.
+
+See the [core update reference](https://github.com/project-minigraf/minigraf/blob/main/docs/CONFIGURATION.md#derived-write-budgets)
+and [error reference](https://github.com/project-minigraf/minigraf/blob/main/docs/ERROR_REFERENCE.md).
 
 ### Incoming references
 
