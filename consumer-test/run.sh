@@ -61,7 +61,13 @@ ARCHIVE="$(find "$WORK/archive" -type f | head -1)"
 [ -n "$ARCHIVE" ] || { echo "::error::no archive minigraf-c-v$VERSION-$PLATFORM.*"; exit 1; }
 echo "archive: $(basename "$ARCHIVE")"
 case "$ARCHIVE" in
-  *.zip) unzip -q "$ARCHIVE" -d "$WORK/pkg" ;;
+  *.zip)
+    if command -v python3 >/dev/null; then
+      python3 -m zipfile -e "$ARCHIVE" "$WORK/pkg"
+    else
+      python -m zipfile -e "$ARCHIVE" "$WORK/pkg"
+    fi
+    ;;
   *)     tar xzf "$ARCHIVE" -C "$WORK/pkg" ;;
 esac
 (cd "$WORK/pkg" && find . -type f | sort)
