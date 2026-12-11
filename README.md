@@ -270,6 +270,9 @@ minigraf_tx_free(tx); /* rolls back if it is still open */
   with `minigraf_string_free`); a staged write returns `{"ok":true}`. A statement that
   fails returns NULL (`minigraf_tx_last_error(tx)`), stages nothing and leaves the
   transaction open. There are no cursors or prepared queries inside a transaction.
+  Reentry (`INT-001`) and finished state (`API-018`) are now checked before
+  decoding `datalog`: NULL or invalid UTF-8 Datalog on a finished transaction
+  returns `API-018`, where it previously returned `API-017`.
 - `minigraf_tx_commit(tx)` (0 or -1) applies everything as one transaction; a commit
   that fails rolls back. `minigraf_tx_rollback(tx)` discards it. Either way it is
   finished: `minigraf_tx_execute`, `minigraf_tx_execute_with`, `minigraf_tx_incoming_refs` and `minigraf_tx_commit`
