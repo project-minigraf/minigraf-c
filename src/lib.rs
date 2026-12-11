@@ -1915,7 +1915,7 @@ pub extern "C" fn minigraf_begin_write(
     }
 }
 
-/// Run one Datalog command inside the transaction: a `transact`/`retract` is
+/// Run one Datalog command inside the transaction: a `transact`/`retract`/`update` is
 /// staged and returns `{"ok":true}`, a `query` reads the committed facts plus
 /// the staged ones, a `rule` is registered at once (a rollback keeps it).
 /// Returns JSON encoded like `minigraf_execute`'s (free it with
@@ -1924,7 +1924,8 @@ pub extern "C" fn minigraf_begin_write(
 /// `API-018` once the transaction is finished.
 ///
 /// A user function cannot call the transaction whose statement runs it:
-/// there `minigraf_tx_execute`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit` and
+/// there `minigraf_tx_execute`, `minigraf_tx_execute_with`,
+/// `minigraf_tx_incoming_refs`, `minigraf_tx_commit` and
 /// `minigraf_tx_rollback` fail with `INT-001` and change nothing, and
 /// `minigraf_tx_free` must not be called.
 #[unsafe(no_mangle)]
@@ -1933,17 +1934,40 @@ pub extern "C" fn minigraf_tx_execute(tx: *mut MiniGrafTx, datalog: *const c_cha
         return std::ptr::null_mut();
     }
     let tx = unsafe { &*tx };
-    let datalog = match arg_str(datalog, "datalog") {
-        Ok(d) => d,
-        Err(e) => {
-            tx.last_error.set(e.to_string());
-            return std::ptr::null_mut();
-        }
-    };
-    tx.with(|t| t.execute(datalog))
+    tx.with(|t| t.execute(arg_str(datalog, "datalog")?))
         .map_or(std::ptr::null_mut(), |r| {
             c_string(query_result_to_json(r)).into_raw()
         })
+}
+
+/// Run a query or bounded update with the bind forms of `minigraf_prepared_execute`.
+/// NULL `bindings_json` means no bindings. Both update budgets are required.
+/// Returns JSON like `minigraf_tx_execute`; free it with `minigraf_string_free`.
+/// On failure returns NULL and sets `minigraf_tx_last_error`; success clears it.
+/// Nothing is staged on failure; earlier statements stay. Reentry is INT-001,
+/// then finished/closed is API-018, before argument decoding (API-017).
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_tx_execute_with(
+    tx: *mut MiniGrafTx,
+    datalog: *const c_char,
+    bindings_json: *const c_char,
+) -> *mut c_char {
+    if tx.is_null() {
+        return std::ptr::null_mut();
+    }
+    let tx = unsafe { &*tx };
+    tx.with(|t| {
+        let datalog = arg_str(datalog, "datalog")?;
+        let bindings = read_bindings(bindings_json)?;
+        let binds: Vec<_> = bindings
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.clone()))
+            .collect();
+        t.execute_with(datalog, &binds)
+    })
+    .map_or(std::ptr::null_mut(), |r| {
+        c_string(query_result_to_json(r)).into_raw()
+    })
 }
 
 /// Commit every staged change as one transaction. Returns 0 on success, -1 on
@@ -4610,3 +4634,6 @@ mod tests {
         minigraf_close(db);
     }
 }
+
+#[cfg(test)]
+mod update_tests;

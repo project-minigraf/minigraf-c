@@ -61,7 +61,13 @@ ARCHIVE="$(find "$WORK/archive" -type f | head -1)"
 [ -n "$ARCHIVE" ] || { echo "::error::no archive minigraf-c-v$VERSION-$PLATFORM.*"; exit 1; }
 echo "archive: $(basename "$ARCHIVE")"
 case "$ARCHIVE" in
-  *.zip) unzip -q "$ARCHIVE" -d "$WORK/pkg" ;;
+  *.zip)
+    if command -v python3 >/dev/null; then
+      python3 -m zipfile -e "$ARCHIVE" "$WORK/pkg"
+    else
+      python -m zipfile -e "$ARCHIVE" "$WORK/pkg"
+    fi
+    ;;
   *)     tar xzf "$ARCHIVE" -C "$WORK/pkg" ;;
 esac
 (cd "$WORK/pkg" && find . -type f | sort)
@@ -70,7 +76,7 @@ for f in include/minigraf.h LICENSE-MIT LICENSE-APACHE; do
 done
 
 cd "$WORK/pkg"
-cp "$HERE/quickstart.c" "$HERE/contract.c" "$HERE/incoming_refs.h" .
+cp "$HERE/quickstart.c" "$HERE/contract.c" "$HERE/incoming_refs.h" "$HERE/update.h" .
 if [ "$PLATFORM" = windows-x86_64 ]; then
   [ -f minigraf.dll.lib ] || { echo "::error::archive has no minigraf.dll.lib import library"; exit 1; }
   # Dash options, not slash: Git Bash would rewrite /I... as a path.

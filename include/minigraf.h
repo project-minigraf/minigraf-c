@@ -340,7 +340,7 @@ int minigraf_register_aggregate(struct MiniGrafDb *db,
 // transaction with `minigraf_tx_free`, also after `minigraf_close`.
 struct MiniGrafTx *minigraf_begin_write(struct MiniGrafDb *handle, const char *options_json);
 
-// Run one Datalog command inside the transaction: a `transact`/`retract` is
+// Run one Datalog command inside the transaction: a `transact`/`retract`/`update` is
 // staged and returns `{"ok":true}`, a `query` reads the committed facts plus
 // the staged ones, a `rule` is registered at once (a rollback keeps it).
 // Returns JSON encoded like `minigraf_execute`'s (free it with
@@ -349,10 +349,21 @@ struct MiniGrafTx *minigraf_begin_write(struct MiniGrafDb *handle, const char *o
 // `API-018` once the transaction is finished.
 //
 // A user function cannot call the transaction whose statement runs it:
-// there `minigraf_tx_execute`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit` and
+// there `minigraf_tx_execute`, `minigraf_tx_execute_with`,
+// `minigraf_tx_incoming_refs`, `minigraf_tx_commit` and
 // `minigraf_tx_rollback` fail with `INT-001` and change nothing, and
 // `minigraf_tx_free` must not be called.
 char *minigraf_tx_execute(struct MiniGrafTx *tx, const char *datalog);
+
+// Run a query or bounded update with the bind forms of `minigraf_prepared_execute`.
+// NULL `bindings_json` means no bindings. Both update budgets are required.
+// Returns JSON like `minigraf_tx_execute`; free it with `minigraf_string_free`.
+// On failure returns NULL and sets `minigraf_tx_last_error`; success clears it.
+// Nothing is staged on failure; earlier statements stay. Reentry is INT-001,
+// then finished/closed is API-018, before argument decoding (API-017).
+char *minigraf_tx_execute_with(struct MiniGrafTx *tx,
+                               const char *datalog,
+                               const char *bindings_json);
 
 // Commit every staged change as one transaction. Returns 0 on success, -1 on
 // error (call `minigraf_tx_last_error`). A commit that fails rolls the
