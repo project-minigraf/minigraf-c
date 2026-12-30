@@ -82,7 +82,8 @@ struct MiniGrafDb *minigraf_open_in_memory(void);
 // Close and free the database, rolling back open transactions and releasing
 // its prepared queries, cursors (including prepared-query cursors) and fact
 // logs. Their handles must still be freed with their respective free functions.
-// Released cursors and logs return NULL without error from next_batch;
+// Released cursors and logs return NULL without error from next_batch, and
+// released cursors report API-018 from `minigraf_cursor_snapshot_version`;
 // prepared queries and finished transactions report API-018.
 //
 // From a user function in a running statement of this database's transaction,
@@ -142,9 +143,27 @@ char *minigraf_cursor_vars(struct MiniGrafCursor *cursor);
 // `minigraf_string_free`. Returns NULL without error at the end or after
 // `minigraf_close` of its database. On error, returns NULL with
 // `minigraf_cursor_last_error` not NULL.
+//
+// A user function cannot call the cursor whose batch runs it: there this and
+// `minigraf_cursor_snapshot_version` fail, and neither `minigraf_cursor_free`
+// nor `minigraf_close` of its database may be called.
 char *minigraf_cursor_next_batch(struct MiniGrafCursor *cursor, size_t max_rows);
 
-// The error of the last `minigraf_cursor_next_batch`, or NULL if it had none.
+// The newest transaction number recorded in the history the cursor reads, in
+// `*out`; 0 for an empty history. Filters, later commits and the rows read so
+// far do not change it. On one open database, until its counter runs out, this
+// is at least the number from `minigraf_tx_commit_with_version` exactly when
+// the history includes that commit.
+//
+// Returns 0 on success, -1 on error (call `minigraf_cursor_last_error`),
+// leaving `*out` unchanged. API-018 after `minigraf_close` of its database,
+// then API-017 if `out` is NULL. A failed lookup can be retried while rows
+// remain. If the lookup made at the end fails, this returns that error from
+// then on.
+int minigraf_cursor_snapshot_version(struct MiniGrafCursor *cursor, uint64_t *out);
+
+// The error of the last `minigraf_cursor_next_batch` or
+// `minigraf_cursor_snapshot_version`, or NULL if it had none.
 // Valid until the next call on the cursor.
 const char *minigraf_cursor_last_error(struct MiniGrafCursor *cursor);
 
@@ -350,9 +369,9 @@ struct MiniGrafTx *minigraf_begin_write(struct MiniGrafDb *handle, const char *o
 //
 // A user function cannot call the transaction whose statement runs it:
 // there `minigraf_tx_execute`, `minigraf_tx_execute_with`,
-// `minigraf_tx_incoming_refs`, `minigraf_tx_commit` and
-// `minigraf_tx_rollback` fail with `INT-001` and change nothing, and
-// `minigraf_tx_free` must not be called.
+// `minigraf_tx_incoming_refs`, `minigraf_tx_commit`,
+// `minigraf_tx_commit_with_version` and `minigraf_tx_rollback` fail with
+// `INT-001` and change nothing, and `minigraf_tx_free` must not be called.
 char *minigraf_tx_execute(struct MiniGrafTx *tx, const char *datalog);
 
 // Run a query or bounded update with the bind forms of `minigraf_prepared_execute`.
@@ -365,10 +384,24 @@ char *minigraf_tx_execute_with(struct MiniGrafTx *tx,
                                const char *datalog,
                                const char *bindings_json);
 
-// Commit every staged change as one transaction. Returns 0 on success, -1 on
-// error (call `minigraf_tx_last_error`). A commit that fails rolls the
-// transaction back; either way it is finished. `API-018` once finished.
+// Commit the staged changes as one transaction. Returns 0 on success, -1 on
+// error (call `minigraf_tx_last_error`). An error does not mean that the
+// changes were rolled back: checkpointing and WAL cleanup can fail after the
+// changes are applied. Either way the transaction is finished. `API-018` once
+// finished.
 int minigraf_tx_commit(struct MiniGrafTx *tx);
+
+// `minigraf_tx_commit`, giving the transaction number recorded on the
+// committed facts. On success `*has_version` is true and `*out` is that
+// number, or `*has_version` is false and `*out` is 0 when there were no facts
+// to record. Compare it with `minigraf_cursor_snapshot_version` on the same
+// open database.
+//
+// Returns 0 on success, -1 on error (call `minigraf_tx_last_error`), leaving
+// both outputs unchanged even if reads already show the facts. `INT-001` from
+// a user function of one of its statements, then `API-018` once finished,
+// then `API-017` if an output is NULL; the last leaves the transaction open.
+int minigraf_tx_commit_with_version(struct MiniGrafTx *tx, bool *has_version, uint64_t *out);
 
 // Discard every staged change and finish the transaction. Does nothing on a
 // finished one. Returns 0; -1 for NULL, and with `INT-001` (call

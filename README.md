@@ -57,7 +57,8 @@ Compile, from the unpacked archive:
   immediately. Released cursors and logs return NULL without error from
   `next_batch`. Each handle must still be freed, which is safe after close.
 - Strings returned by the `*_last_error` functions belong to the object and are valid
-  until its next call. Every error message starts with its code, such as `[API-015]`.
+  until its next call. Every error message starts with its code, such as `[API-015]`, except
+  a call to a cursor from its own batch (see [User functions](#user-functions)).
 - Incoming-reference results own their strings until `minigraf_incoming_refs_free`;
   never pass these strings to `minigraf_string_free`. Their lifetime is independent
   of the transaction and database.
@@ -80,6 +81,7 @@ Compile, from the unpacked archive:
 | `minigraf_query(db, datalog)` | Open a cursor; its answer is fixed when it opens |
 | `minigraf_cursor_vars(c)` | The `:find` variables, as a JSON array |
 | `minigraf_cursor_next_batch(c, n)` | Up to `n` rows as JSON (like `execute`'s `results`); NULL at the end or on error (`minigraf_cursor_last_error`) |
+| `minigraf_cursor_snapshot_version(c, &out)` | The newest transaction number in the history it reads (see [Read and commit versions](#read-and-commit-versions)); 0 on success, -1 on error (`minigraf_cursor_last_error`) |
 | `minigraf_cursor_free(c)` | Close and free a cursor |
 | `minigraf_fact_log(db, filter_json)` | Stream every fact version; filter keys `attributes`, `attribute_prefixes`, `entities`, `tx_from`, `tx_to`, `order` (`"tx"`/`"storage"`), `window`; NULL = all |
 | `minigraf_fact_log_next_batch(log, n)` | Up to `n` records as a JSON array (see below); NULL at the end or on error (`minigraf_fact_log_last_error`) |
@@ -242,13 +244,16 @@ char *r = minigraf_execute(db,
 - **Re-entry.** A callback may query the same database, open a cursor, write, or register
   another function: no lock of the handle is held while the core runs. A callback must not
   close the database it runs on. In a transaction statement, such a close is refused
-  with `INT-001` in `minigraf_last_error(db)` and leaves the database open.
+  with `INT-001` in `minigraf_last_error(db)` and leaves the database open. Nor may a callback
+  free the cursor whose batch runs it. `minigraf_cursor_next_batch` and
+  `minigraf_cursor_snapshot_version` on that cursor fail with "the cursor is already reading
+  a batch".
 
 ## Write transactions
 
 A write transaction stages several `transact`, `retract` and `query` statements, with
 queries seeing what it staged, and then commits them as one transaction or rolls them
-back (minigraf#824, v3.0.0). This binding currently pins core commit `38b10383`.
+back (minigraf#824, v3.0.0).
 
 ```c
 MiniGrafTx *tx = minigraf_begin_write(db, "{\"chunk_facts\": 10000}");
@@ -273,11 +278,12 @@ minigraf_tx_free(tx); /* rolls back if it is still open */
   Reentry (`INT-001`) and finished state (`API-018`) are now checked before
   decoding `datalog`: NULL or invalid UTF-8 Datalog on a finished transaction
   returns `API-018`, where it previously returned `API-017`.
-- `minigraf_tx_commit(tx)` (0 or -1) applies everything as one transaction; a commit
-  that fails rolls back. `minigraf_tx_rollback(tx)` discards it. Either way it is
-  finished: `minigraf_tx_execute`, `minigraf_tx_execute_with`, `minigraf_tx_incoming_refs` and `minigraf_tx_commit`
-  then fail with API-018, and
-  `minigraf_tx_rollback` does nothing and returns 0.
+- `minigraf_tx_commit(tx)` (0 or -1) applies everything as one transaction. An error does
+  not mean that the changes were rolled back: checkpointing and WAL cleanup can fail after
+  the changes are applied. `minigraf_tx_rollback(tx)` discards them. After either, the
+  transaction is finished: `minigraf_tx_execute`, `minigraf_tx_execute_with`,
+  `minigraf_tx_incoming_refs`, `minigraf_tx_commit` and `minigraf_tx_commit_with_version`
+  fail with API-018, and `minigraf_tx_rollback` does nothing and returns 0.
 - `minigraf_tx_free(tx)` rolls back an open transaction and frees it; NULL is a no-op.
   Commit is always explicit.
 - `minigraf_close(db)` rolls back any open transaction. Later calls on
@@ -290,7 +296,7 @@ minigraf_tx_free(tx); /* rolls back if it is still open */
 - Several threads may use the transaction handle, but its calls run one at a time.
 - An open transaction holds the database's write lock until it finishes, so end every
   transaction explicitly or through `minigraf_tx_free`. On the thread that began it, database
-  calls (`minigraf_execute`, `minigraf_query`, `minigraf_prepare`, `minigraf_fact_log`, `minigraf_checkpoint`, another `minigraf_begin_write`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`minigraf_tx_execute`, `minigraf_tx_execute_with`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit`, `minigraf_tx_rollback`) gets INT-001 too. On
+  calls (`minigraf_execute`, `minigraf_query`, `minigraf_prepare`, `minigraf_fact_log`, `minigraf_checkpoint`, another `minigraf_begin_write`, prepared queries) fail with INT-001, and so do user functions its statements run. A user function that calls the transaction it runs in (`minigraf_tx_execute`, `minigraf_tx_execute_with`, `minigraf_tx_incoming_refs`, `minigraf_tx_commit`, `minigraf_tx_commit_with_version`, `minigraf_tx_rollback`) gets INT-001 too. On
   other threads, writes and attempts to begin a transaction wait until this one
   ends. Queries can still read committed data. Use a transaction on the thread that began it: a thread that uses one it did
   not begin and then writes through the database waits on that transaction.
@@ -361,6 +367,39 @@ cannot call back into their own transaction.
 
 See the [core update reference](https://github.com/project-minigraf/minigraf/blob/main/docs/CONFIGURATION.md#derived-write-budgets)
 and [error reference](https://github.com/project-minigraf/minigraf/blob/main/docs/ERROR_REFERENCE.md).
+
+### Read and commit versions
+
+To tell whether a read included a write, compare two transaction numbers from the same
+open database (minigraf#1031, first in the next 3.0.0-line release):
+
+```c
+MiniGrafTx *tx = minigraf_begin_write(db, NULL);
+minigraf_string_free(minigraf_tx_execute(tx, "(transact [[:alice :balance 90]])"));
+bool has_version;
+uint64_t committed, read;
+int ok = minigraf_tx_commit_with_version(tx, &has_version, &committed) == 0;
+minigraf_tx_free(tx);
+
+MiniGrafCursor *c = minigraf_query(db, "(query [:find ?b :where [:alice :balance ?b]])");
+if (ok && has_version && minigraf_cursor_snapshot_version(c, &read) == 0 && read >= committed) {
+    /* The history this query reads includes the commit, even if a filter hides its facts. */
+}
+minigraf_cursor_free(c);
+```
+
+- `minigraf_cursor_snapshot_version(c, &out)` gives the newest transaction number
+  recorded in the history the cursor reads, or 0 for an empty history. It also works
+  after the last row. After `minigraf_close(db)` it fails with API-018. A failed lookup
+  can be retried while rows remain; if the lookup made at the end of the rows fails, that
+  error is returned from then on, and the rows are not affected.
+- `minigraf_tx_commit_with_version(tx, &has_version, &out)` is `minigraf_tx_commit` that
+  also gives the number of the commit. When there was nothing to record, `has_version` is
+  false and `out` is 0. A NULL output is API-017 and leaves the transaction open.
+- An error leaves the outputs unchanged. After a failed commit, reads may already show
+  the facts.
+- Do not compare numbers across a reopen, between files or after the 64-bit counter runs
+  out, or take one as proof of durability. See [comparison limits](https://github.com/project-minigraf/minigraf/blob/main/docs/DURABILITY.md#read-and-commit-versions).
 
 ### Incoming references
 
