@@ -19,6 +19,7 @@ include = [
     "minigraf_query",
     "minigraf_cursor_vars",
     "minigraf_cursor_next_batch",
+    "minigraf_cursor_snapshot_version",
     "minigraf_cursor_last_error",
     "minigraf_cursor_free",
     "minigraf_fact_log",

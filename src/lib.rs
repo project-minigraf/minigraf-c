@@ -36,6 +36,20 @@ impl LastError {
         }
     }
 
+    /// Record the outcome of a call.
+    fn outcome<T>(&self, result: Result<T, String>) -> Option<T> {
+        match result {
+            Ok(v) => {
+                self.clear();
+                Some(v)
+            }
+            Err(e) => {
+                self.set(e);
+                None
+            }
+        }
+    }
+
     fn as_ptr(&self) -> *const c_char {
         match self.0.lock() {
             Ok(guard) => guard.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
@@ -92,7 +106,7 @@ pub struct MiniGrafDb {
     /// keep the file open. Prepared-query setters also register the queries
     /// they create here.
     prepared: Arc<Registry<minigraf::PreparedQuery>>,
-    cursors: Arc<Registry<minigraf::Cursor>>,
+    cursors: Arc<Registry<CursorState>>,
     fact_logs: Arc<Registry<minigraf::FactLog>>,
     /// Every write transaction begun on this handle, rolled back when it is
     /// closed (minigraf#824).
@@ -240,7 +254,8 @@ pub extern "C" fn minigraf_open_in_memory() -> *mut MiniGrafDb {
 /// Close and free the database, rolling back open transactions and releasing
 /// its prepared queries, cursors (including prepared-query cursors) and fact
 /// logs. Their handles must still be freed with their respective free functions.
-/// Released cursors and logs return NULL without error from next_batch;
+/// Released cursors and logs return NULL without error from next_batch, and
+/// released cursors report API-018 from `minigraf_cursor_snapshot_version`;
 /// prepared queries and finished transactions report API-018.
 ///
 /// From a user function in a running statement of this database's transaction,
@@ -517,21 +532,86 @@ pub extern "C" fn minigraf_current_tx_count(handle: *mut MiniGrafDb, out: *mut u
 
 // ─── Cursor ───────────────────────────────────────────────────────────────────
 
+enum CursorState {
+    Reading(minigraf::Cursor),
+    /// The end was reached. The core cursor is dropped to release its
+    /// snapshot, so the outcome of its version lookup is kept.
+    Ended(Result<u64, String>),
+}
+
 pub struct MiniGrafCursor {
     vars: Vec<String>,
-    cursor: Arc<Slot<minigraf::Cursor>>,
+    /// `None` once its database is closed.
+    cursor: Arc<Slot<CursorState>>,
+    /// The thread reading a batch, which holds `cursor` meanwhile. A call
+    /// from it comes from a user function and would wait for `cursor` forever.
+    running: Mutex<Option<std::thread::ThreadId>>,
     last_error: LastError,
 }
 
 impl MiniGrafCursor {
     fn new(
         cursor: minigraf::Cursor,
-        registry: &Registry<minigraf::Cursor>,
+        registry: &Registry<CursorState>,
     ) -> Result<Self, MinigrafError> {
         Ok(Self {
             vars: cursor.vars().to_vec(),
-            cursor: register(registry, cursor)?,
+            cursor: register(registry, CursorState::Reading(cursor))?,
+            running: Mutex::new(None),
             last_error: LastError::default(),
+        })
+    }
+
+    /// Run `f` on the state and record its outcome before another thread's
+    /// call, which waits here, can start.
+    fn with<T>(&self, f: impl FnOnce(&mut Option<CursorState>) -> Result<T, String>) -> Option<T> {
+        if runs_here(&self.running) {
+            let busy = "the cursor is already reading a batch";
+            return self.last_error.outcome(Err(busy.to_string()));
+        }
+        match self.cursor.lock() {
+            Ok(mut guard) => self.last_error.outcome(f(&mut guard)),
+            Err(_) => self
+                .last_error
+                .outcome(Err("cursor lock poisoned".to_string())),
+        }
+    }
+
+    fn next_batch(&self, max_rows: usize) -> Option<String> {
+        self.with(|state| {
+            let Some(CursorState::Reading(cursor)) = state else {
+                return Ok(None);
+            };
+            let batch = {
+                let _running = Running::here(&self.running);
+                cursor.next_batch(max_rows).map_err(|e| e.to_string())?
+            };
+            if let Some(batch) = batch {
+                return Ok(Some(rows_to_json(batch.rows())));
+            }
+            let version = cursor.snapshot_version().map_err(|e| e.to_string());
+            *state = Some(CursorState::Ended(version));
+            Ok(None)
+        })
+        .flatten()
+    }
+
+    fn snapshot_version(&self, out: *mut u64) -> Option<()> {
+        self.with(|state| {
+            let state = state
+                .as_ref()
+                .ok_or_else(|| MinigrafError::closed("cursor").to_string())?;
+            if out.is_null() {
+                return Err(MinigrafError::invalid_argument("out is NULL").to_string());
+            }
+            let version = match state {
+                CursorState::Reading(cursor) => {
+                    cursor.snapshot_version().map_err(|e| e.to_string())?
+                }
+                CursorState::Ended(version) => version.clone()?,
+            };
+            unsafe { *out = version };
+            Ok(())
         })
     }
 }
@@ -583,6 +663,10 @@ pub extern "C" fn minigraf_cursor_vars(cursor: *mut MiniGrafCursor) -> *mut c_ch
 /// `minigraf_string_free`. Returns NULL without error at the end or after
 /// `minigraf_close` of its database. On error, returns NULL with
 /// `minigraf_cursor_last_error` not NULL.
+///
+/// A user function cannot call the cursor whose batch runs it: there this and
+/// `minigraf_cursor_snapshot_version` fail, and neither `minigraf_cursor_free`
+/// nor `minigraf_close` of its database may be called.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_cursor_next_batch(
     cursor: *mut MiniGrafCursor,
@@ -592,31 +676,36 @@ pub extern "C" fn minigraf_cursor_next_batch(
         return std::ptr::null_mut();
     }
     let cursor = unsafe { &*cursor };
-    cursor.last_error.clear();
-    let mut guard = match cursor.cursor.lock() {
-        Ok(g) => g,
-        Err(_) => {
-            cursor.last_error.set("cursor lock poisoned".into());
-            return std::ptr::null_mut();
-        }
-    };
-    let Some(c) = guard.as_mut() else {
-        return std::ptr::null_mut();
-    };
-    match c.next_batch(max_rows) {
-        Ok(Some(batch)) => c_string(rows_to_json(batch.rows())).into_raw(),
-        Ok(None) => {
-            *guard = None;
-            std::ptr::null_mut()
-        }
-        Err(e) => {
-            cursor.last_error.set(e.to_string());
-            std::ptr::null_mut()
-        }
-    }
+    cursor
+        .next_batch(max_rows)
+        .map_or(std::ptr::null_mut(), |rows| c_string(rows).into_raw())
 }
 
-/// The error of the last `minigraf_cursor_next_batch`, or NULL if it had none.
+/// The newest transaction number recorded in the history the cursor reads, in
+/// `*out`; 0 for an empty history. Filters, later commits and the rows read so
+/// far do not change it. On one open database, until its counter runs out, this
+/// is at least the number from `minigraf_tx_commit_with_version` exactly when
+/// the history includes that commit.
+///
+/// Returns 0 on success, -1 on error (call `minigraf_cursor_last_error`),
+/// leaving `*out` unchanged. API-018 after `minigraf_close` of its database,
+/// then API-017 if `out` is NULL. A failed lookup can be retried while rows
+/// remain. If the lookup made at the end fails, this returns that error from
+/// then on.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_cursor_snapshot_version(
+    cursor: *mut MiniGrafCursor,
+    out: *mut u64,
+) -> c_int {
+    if cursor.is_null() {
+        return -1;
+    }
+    let cursor = unsafe { &*cursor };
+    cursor.snapshot_version(out).map_or(-1, |()| 0)
+}
+
+/// The error of the last `minigraf_cursor_next_batch` or
+/// `minigraf_cursor_snapshot_version`, or NULL if it had none.
 /// Valid until the next call on the cursor.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_cursor_last_error(cursor: *mut MiniGrafCursor) -> *const c_char {
@@ -640,7 +729,7 @@ pub struct MiniGrafPrepared {
     slot: Arc<Slot<minigraf::PreparedQuery>>,
     /// Its database's registry, where the setters list the queries they derive.
     registry: Arc<Registry<minigraf::PreparedQuery>>,
-    cursors: Arc<Registry<minigraf::Cursor>>,
+    cursors: Arc<Registry<CursorState>>,
     last_error: LastError,
 }
 
@@ -1739,12 +1828,10 @@ struct TxSlot {
 }
 
 impl TxSlot {
-    /// Whether this thread is running a statement of this transaction. Only
-    /// the thread that set `running` can read its own id there, so the answer
-    /// cannot change under the caller. Checked before `tx` is locked:
-    /// another thread's call passes and waits for the statement.
+    /// Checked before `tx` is locked: another thread's call passes and waits
+    /// for the statement.
     fn in_own_statement(&self) -> bool {
-        *self.running.lock().unwrap_or_else(|e| e.into_inner()) == Some(std::thread::current().id())
+        runs_here(&self.running)
     }
 }
 
@@ -1788,8 +1875,23 @@ pub struct MiniGrafTx {
     last_error: LastError,
 }
 
-/// Clears `TxSlot::running` when the statement ends, also by a panic.
+/// Marks this thread as running a statement or reading a batch. Cleared when
+/// that ends, also by a panic. Declare it after the guard of the object's
+/// slot, so that it is cleared before the slot is released.
 struct Running<'a>(&'a Mutex<Option<std::thread::ThreadId>>);
+
+impl<'a> Running<'a> {
+    fn here(running: &'a Mutex<Option<std::thread::ThreadId>>) -> Self {
+        *running.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::thread::current().id());
+        Running(running)
+    }
+}
+
+/// Whether this thread is the one in `running`. Only that thread can read its
+/// own id there, so the answer cannot change under the caller.
+fn runs_here(running: &Mutex<Option<std::thread::ThreadId>>) -> bool {
+    *running.lock().unwrap_or_else(|e| e.into_inner()) == Some(std::thread::current().id())
+}
 
 impl Drop for Running<'_> {
     fn drop(&mut self) {
@@ -1810,6 +1912,26 @@ fn tx_finished() -> String {
 }
 
 impl MiniGrafTx {
+    /// Commit, unless `check` fails: it runs on an open transaction, before
+    /// the transaction is taken.
+    fn commit(&self, check: impl FnOnce() -> Result<(), String>) -> Option<Option<u64>> {
+        if self.slot.in_own_statement() {
+            return self.outcome(Err(tx_reentered()));
+        }
+        let Ok(mut guard) = self.slot.tx.lock() else {
+            return self.outcome(Err("transaction lock poisoned".to_string()));
+        };
+        if guard.is_some()
+            && let Err(e) = check()
+        {
+            return self.outcome(Err(e));
+        }
+        self.outcome(match guard.take() {
+            Some(tx) => tx.commit_with_version().map_err(|e| e.to_string()),
+            None => Err(tx_finished()),
+        })
+    }
+
     /// Run `f` on the open transaction; on an error, set `last_error`.
     fn with<T>(
         &self,
@@ -1821,11 +1943,7 @@ impl MiniGrafTx {
         let result = match self.slot.tx.lock() {
             Ok(mut guard) => match guard.as_mut() {
                 Some(tx) => {
-                    // Declared after `guard`, so cleared before `slot` is
-                    // released.
-                    *self.slot.running.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(std::thread::current().id());
-                    let _running = Running(&self.slot.running);
+                    let _running = Running::here(&self.slot.running);
                     f(tx).map_err(|e| e.to_string())
                 }
                 None => Err(tx_finished()),
@@ -1836,16 +1954,7 @@ impl MiniGrafTx {
     }
 
     fn outcome<T>(&self, result: Result<T, String>) -> Option<T> {
-        match result {
-            Ok(v) => {
-                self.last_error.clear();
-                Some(v)
-            }
-            Err(e) => {
-                self.last_error.set(e);
-                None
-            }
-        }
+        self.last_error.outcome(result)
     }
 }
 
@@ -1925,9 +2034,9 @@ pub extern "C" fn minigraf_begin_write(
 ///
 /// A user function cannot call the transaction whose statement runs it:
 /// there `minigraf_tx_execute`, `minigraf_tx_execute_with`,
-/// `minigraf_tx_incoming_refs`, `minigraf_tx_commit` and
-/// `minigraf_tx_rollback` fail with `INT-001` and change nothing, and
-/// `minigraf_tx_free` must not be called.
+/// `minigraf_tx_incoming_refs`, `minigraf_tx_commit`,
+/// `minigraf_tx_commit_with_version` and `minigraf_tx_rollback` fail with
+/// `INT-001` and change nothing, and `minigraf_tx_free` must not be called.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_tx_execute(tx: *mut MiniGrafTx, datalog: *const c_char) -> *mut c_char {
     if tx.is_null() {
@@ -1970,26 +2079,57 @@ pub extern "C" fn minigraf_tx_execute_with(
     })
 }
 
-/// Commit every staged change as one transaction. Returns 0 on success, -1 on
-/// error (call `minigraf_tx_last_error`). A commit that fails rolls the
-/// transaction back; either way it is finished. `API-018` once finished.
+/// Commit the staged changes as one transaction. Returns 0 on success, -1 on
+/// error (call `minigraf_tx_last_error`). An error does not mean that the
+/// changes were rolled back: checkpointing and WAL cleanup can fail after the
+/// changes are applied. Either way the transaction is finished. `API-018` once
+/// finished.
 #[unsafe(no_mangle)]
 pub extern "C" fn minigraf_tx_commit(tx: *mut MiniGrafTx) -> c_int {
     if tx.is_null() {
         return -1;
     }
     let tx = unsafe { &*tx };
-    if tx.slot.in_own_statement() {
-        return tx.outcome::<()>(Err(tx_reentered())).map_or(-1, |()| 0);
+    tx.commit(|| Ok(())).map_or(-1, |_| 0)
+}
+
+/// `minigraf_tx_commit`, giving the transaction number recorded on the
+/// committed facts. On success `*has_version` is true and `*out` is that
+/// number, or `*has_version` is false and `*out` is 0 when there were no facts
+/// to record. Compare it with `minigraf_cursor_snapshot_version` on the same
+/// open database.
+///
+/// Returns 0 on success, -1 on error (call `minigraf_tx_last_error`), leaving
+/// both outputs unchanged even if reads already show the facts. `INT-001` from
+/// a user function of one of its statements, then `API-018` once finished,
+/// then `API-017` if an output is NULL; the last leaves the transaction open.
+#[unsafe(no_mangle)]
+pub extern "C" fn minigraf_tx_commit_with_version(
+    tx: *mut MiniGrafTx,
+    has_version: *mut bool,
+    out: *mut u64,
+) -> c_int {
+    if tx.is_null() {
+        return -1;
     }
-    let result = match tx.slot.tx.lock() {
-        Ok(mut guard) => match guard.take() {
-            Some(t) => t.commit().map_err(|e| e.to_string()),
-            None => Err(tx_finished()),
-        },
-        Err(_) => Err("transaction lock poisoned".to_string()),
-    };
-    tx.outcome(result).map_or(-1, |()| 0)
+    let tx = unsafe { &*tx };
+    let committed = tx.commit(|| {
+        if has_version.is_null() || out.is_null() {
+            let what = if out.is_null() { "out" } else { "has_version" };
+            return Err(MinigrafError::invalid_argument(format!("{what} is NULL")).to_string());
+        }
+        Ok(())
+    });
+    match committed {
+        Some(version) => {
+            unsafe {
+                *has_version = version.is_some();
+                *out = version.unwrap_or(0);
+            }
+            0
+        }
+        None => -1,
+    }
 }
 
 /// Discard every staged change and finish the transaction. Does nothing on a
@@ -4637,3 +4777,6 @@ mod tests {
 
 #[cfg(test)]
 mod update_tests;
+
+#[cfg(test)]
+mod version_tests;

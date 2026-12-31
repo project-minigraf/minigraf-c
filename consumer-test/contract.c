@@ -4,6 +4,7 @@
 #include "minigraf.h"
 #include "incoming_refs.h"
 #include "update.h"
+#include "version.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -224,6 +225,7 @@ int main(int argc, char **argv) {
 
     failures += incoming_refs_test(argv[1]);
     failures += update_test(argv[1]);
+    failures += version_test(argv[1]);
 
     if (failures) fprintf(stderr, "%d check(s) failed\n", failures);
     return failures ? 1 : 0;

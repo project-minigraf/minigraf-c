@@ -6,6 +6,7 @@
 #include "minigraf.h"
 #include "../../consumer-test/incoming_refs.h"
 #include "../../consumer-test/update.h"
+#include "../../consumer-test/version.h"
 
 static int failures = 0;
 #define CHECK(cond, what) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); failures++; } } while (0)
@@ -172,6 +173,7 @@ int main(int argc, char **argv) {
     close_releases_readers(argv[1]);
     failures += incoming_refs_test(argv[1]);
     failures += update_test(argv[1]);
+    failures += version_test(argv[1]);
 
     if (failures > 0) {
         fprintf(stderr, "%d check(s) failed\n", failures);
